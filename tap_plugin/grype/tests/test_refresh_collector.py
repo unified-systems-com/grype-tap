@@ -20,6 +20,9 @@ from tap_plugin.grype.collectors import refresh as mod
 from tap_plugin.grype.home import HOME_ENV
 from tap_plugin.grype.installer import InstallError
 
+from tap_cares.run_context import CollectionContext
+from tap_cares.tests.fakes import fake_config
+
 PACKAGE = Path(mod.__file__).parent.parent
 BINARY = Path("/home/nonroot/.local/share/tap/grype/bin/grype-v0.120.1")
 
@@ -28,11 +31,25 @@ def status(built: datetime) -> database.DbStatus:
     return database.DbStatus(schema_version="v6.1.10", built=built, source="https://grype.anchore.io/")
 
 
-def make() -> mod.GrypeDatabaseRefreshCollector:
-    instance = mod.GrypeDatabaseRefreshCollector.__new__(mod.GrypeDatabaseRefreshCollector)
-    instance.results = {"info": [], "warn": [], "error": []}
-    instance._produced_batches, instance._surfaces, instance._surfaces_declared, instance.summary = [], [], False, ""
-    return instance
+class Harness:
+    """One collector and the run context core would hand it (req-tap-cares-run-report): run it, read the report."""
+
+    def __init__(self) -> None:
+        self.collector = mod.GrypeDatabaseRefreshCollector(fake_config())
+        self.ctx = CollectionContext(
+            self.collector.config, collector_class=mod.GrypeDatabaseRefreshCollector, registry_key="grype:database_refresh"
+        )
+
+    def run(self) -> None:
+        self.collector.run(self.ctx)
+
+    @property
+    def summary(self) -> str:
+        return self.ctx.report.summary
+
+
+def make() -> Harness:
+    return Harness()
 
 
 @pytest.fixture
@@ -60,8 +77,8 @@ def calls(monkeypatch) -> list[str]:
     return seen
 
 
-def codes(instance: mod.GrypeDatabaseRefreshCollector, level: str) -> list[str]:
-    return [entry["message_code"] for entry in instance.results[level]]
+def codes(instance: Harness, level: str) -> list[str]:
+    return [entry["message_code"] for entry in instance.ctx.report.entries(level)]
 
 
 class TestRun:
@@ -69,7 +86,8 @@ class TestRun:
         instance = make()
         instance.run()
         assert calls == ["install", "refresh"]
-        assert instance._produced_batches == [] and instance._surfaces_declared is True
+        assert instance.ctx.produced_batches == [] and instance.ctx.surfaces_declared is True
+        assert instance.ctx.report.declared == "none"
         assert codes(instance, "info") == ["RUN_STARTED", "RUN_FINISHED"]
         assert instance.summary.startswith("Database installed: v6.1.10@")
         assert (home / "settings.json").exists()  # the operator's defaults are written once, never over a choice
