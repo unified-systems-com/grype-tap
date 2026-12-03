@@ -10,6 +10,13 @@ lifecycle of the findings it writes. **What lives elsewhere.** The package, libr
 types and the SBOM builder are computing_core's; the vulnerability, scanner, scan-run and finding types
 are compliance_core's. It ships no pages and no types of its own.
 
+**Requires.** TAP v0.6.4 or later (`requires_tap = ">=0.6.4"`), with compliance_core v0.9.1 and
+computing_core v0.13.0 in the `ci` boot record. Both collectors report only through the run context
+core hands to `run(self, ctx)` (0.6.4's run report) and declare that they have nothing to configure
+(`NOT_CONFIGURABLE`, 0.6.0's run configurations). Each one's configuration is seeded by
+`grift/run_configuration.grift.json`, and the two schedules target those configurations. The operator
+settings stay in `<home>/settings.json`, never on the grid. The plugin has no migrations.
+
 **Read first.** `specs/spec-grype-v0.md` is the canon; the code is checked against it. Status of each
 requirement is in its table; nothing is built until it is marked.
 
@@ -21,7 +28,7 @@ scripts/spawn-session.sh <label> cli --from 'git+https://github.com/unified-syst
 
 Two things the spawn will not tell you until it fails:
 
-- `--from` clones a **branch or tag name**. A commit sha fails at the stage-0 fetch (`Remote branch <sha> not found`). This repository has no release tag yet, so use `main`, or the name of your own branch when the work you are testing lives on one; `@main` reads `main`'s `ci` record and nothing about your branch.
+- `--from` clones a **branch or tag name**. A commit sha fails at the stage-0 fetch (`Remote branch <sha> not found`). Use a release tag, `main`, or the name of your own branch when the work you are testing lives on one; `@main` reads `main`'s `ci` record and nothing about your branch.
 - The `ci` record pins this plugin at a commit, and the spawn clones `_dev-plugins/grype` at **that** commit, which can predate the package. Pre-boot then aborts with `/app/_dev-plugins/grype does not appear to be a Python project`. Move the clone to the code under test and bring the stack up again:
 
   ```sh
@@ -32,7 +39,7 @@ Two things the spawn will not tell you until it fails:
 Then run the whole suite in the `web` container, one pytest at a time per stack:
 
 ```sh
-scripts/dc exec -T web uv run pytest -p no:cacheprovider --pyargs tap_plugin.grype
+scripts/dc exec -T web uv run --no-sync pytest -p no:cacheprovider --pyargs tap_plugin.grype
 ```
 
 The modules that import no Django (binary, database, mirror, output, facts, targets, scan) also run on the host with the standard library only:

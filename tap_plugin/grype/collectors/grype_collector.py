@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 from uuid import uuid7
 
 from tap_plugin.computing_core.sbom.builder import build_cyclonedx
@@ -30,6 +30,7 @@ from tap_plugin.grype.home import resolve_home
 from tap_plugin.grype.scan import ScanError, scan_document, scratch_dir
 from tap_plugin.grype.settings import Settings, SettingsError, load_settings
 
+from tap_cares import NOT_CONFIGURABLE
 from tap_cares.collectors.base import CollectorBase
 from tap_cares.collectors.readiness import (
     CollectorReadinessStatus,
@@ -39,7 +40,13 @@ from tap_cares.collectors.readiness import (
     check_warn,
 )
 from tap_cares.exceptions import GriftRejectedError
-from tap_cares.models import CollectionJob, CollectionJobStatus
+from tap_cares.models import CollectionJob
+from tap_cares.run_report import Scope
+from tap_cares.runs import RunStatus
+
+if TYPE_CHECKING:
+    from tap_cares.collectors.config import CollectorConfig
+    from tap_cares.run_context import CollectionContext
 
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
 _SITE_STARTED = "483e"
@@ -64,6 +71,12 @@ RETRYABLE_CODES = frozenset({"entity_version_conflict"})
 #: Run outcomes that leave the collection job failed: the run node exists (the evidence a scan was attempted) but the
 #: job must not read as a success.
 FAILED_OUTCOMES = frozenset({"failed", "db-stale", "db-unavailable"})
+
+#: The one unit of work a scan run declares (req-tap-cares-run-conclusion): the packages and libraries on the grid. It ends
+#: `complete` for a run of outcome `ok`, `partial` (reason `scan_partial`) for `partial`; a failed outcome raises. A fire
+#: that skips because another job runs declares no scopes: it was asked to do nothing, and it ends `complete` on purpose
+#: (Q25a: a job that fails daily for a benign overlap trains its readers to ignore failures).
+INVENTORY_SCOPE = Scope("surface", "grid-inventory")
 
 _VERSION = re.compile(r"(\d+\.\d+\.\d+)")
 
@@ -100,11 +113,13 @@ def retryable(codes: Sequence[str]) -> bool:
 def other_running_job(own_job_id: Any) -> CollectionJob | None:
     """Another collection job that is running now (Q25a, 2026-10-25), or ``None``.
 
-    Status alone decides, however long the row has been running. A row left `RUNNING` by a dead worker is core's to
-    finalize (`tap_cares.services.reaper` reaps a `RUNNING` job with no live claim); this plugin does not second-guess it
-    with an age of its own, because an age would let a scan run beside a genuinely long inventory collection.
+    Status alone decides, however long the row has been running. Under the run convention `running` covers a job from
+    kickoff to close, so one still queued counts too: it may start writing at any moment (req-tap-cares-run-collection-job).
+    A row left `running` by a dead worker is core's to close (the run mop-up abandons it); this plugin does not
+    second-guess it with an age of its own, because an age would let a scan run beside a genuinely long inventory
+    collection.
     """
-    return CollectionJob.objects.filter(status=CollectionJobStatus.RUNNING.value).exclude(entity_id=own_job_id).first()
+    return CollectionJob.objects.filter(status=RunStatus.RUNNING.value).exclude(entity_id=own_job_id).first()
 
 
 def target_signature(
@@ -133,52 +148,63 @@ def target_signature(
 
 
 class GrypeCollector(CollectorBase):
+    #: Nothing to configure on the grid (req-grype-run-configuration): a scan covers every live package and library, and
+    #: the settings it reads are the operator's file (req-grype-database-3). Its one configuration is seeded in
+    #: ``grift/run_configuration.grift.json``.
+    RUN_CONFIGURATION = NOT_CONFIGURABLE
+    #: One scan at a time: two scans over the same grid would plan the same findings and race to write them.
+    OVERLAP_WITHIN_CONFIGURATION: ClassVar[bool] = False
+    OVERLAP_ACROSS_CONFIGURATIONS: ClassVar[bool] = False
     #: The seam tests replace with a fake Grype; production runs the real binary.
     runner: Runner = staticmethod(run_command)  # type: ignore[assignment]
 
-    def run(self) -> None:
-        self.declare_no_surfaces()
-        self.record_info(_SITE_STARTED, "RUN_STARTED", "Scanning the packages and libraries on the grid with the pinned Grype.")
+    def run(self, ctx: CollectionContext) -> None:
+        ctx.declare_no_surfaces()
+        ctx.report.info(_SITE_STARTED, "RUN_STARTED", "Scanning the packages and libraries on the grid with the pinned Grype.")
         blocker = other_running_job(self.config.collection_job_entity_id)
         if blocker is not None:
-            self.summary = f"Skipped: collection job {blocker.entity_id} is running; no scan was made and no run was written."
-            self.record_warn(_SITE_SKIPPED, "SKIPPED_OTHER_JOB_RUNNING", self.summary, message_data={"job": str(blocker.entity_id)})
+            summary = f"Skipped: collection job {blocker.entity_id} is running; no scan was made and no run was written."
+            ctx.report.set_summary(summary)
+            ctx.report.warn(_SITE_SKIPPED, "SKIPPED_OTHER_JOB_RUNNING", summary, message_data={"job": str(blocker.entity_id)})
+            ctx.report.declare_no_scopes()
             return
+        ctx.report.declare_scopes([INVENTORY_SCOPE])
         home = resolve_home()
         try:
             settings = load_settings(home)
             pin = load_pin()
         except (SettingsError, PinError) as exc:
-            self._fail(_SITE_SETTINGS, "SETTINGS_INVALID", f"the settings or the pin are not usable; nothing was scanned: {exc}")
+            self._fail(ctx, _SITE_SETTINGS, "SETTINGS_INVALID", f"the settings or the pin are not usable; nothing was scanned: {exc}")
         binary = home / "bin" / "grype"
         version = reported_version(binary, self.runner)
         wanted = pin.version.lstrip("v")
         if version != wanted:
             self._fail(
+                ctx,
                 _SITE_BINARY,
                 "BINARY_VERSION_MISMATCH",
                 f"the installed Grype reports {version or 'nothing'}, the pin is {wanted}; nothing was scanned and no run was written.",
             )
         scanner_id = reader.read_scanner_id()
         if scanner_id is None:
-            self._fail(_SITE_SCANNER, "SCANNER_MISSING", "the grype scanner node is not on the grid (its seed was not applied); nothing was scanned.")
+            self._fail(ctx, _SITE_SCANNER, "SCANNER_MISSING", "the grype scanner node is not on the grid (its seed was not applied); nothing was scanned.")
 
         last = ""
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 with database.lock(home, exclusive=False):
-                    landed = self._attempt(home, binary, settings, version, scanner_id)
+                    landed = self._attempt(ctx, home, binary, settings, version, scanner_id)
             except database.Busy as exc:
-                self._fail(_SITE_BUSY, "REFRESH_RUNNING", f"the database is being refreshed, so nothing was scanned: {exc}")
+                self._fail(ctx, _SITE_BUSY, "REFRESH_RUNNING", f"the database is being refreshed, so nothing was scanned: {exc}")
             if isinstance(landed, str):  # the grid moved: read it again
                 last = landed
-                self.record_warn(_SITE_RETRY, "GRID_MOVED_RETRYING", f"attempt {attempt} of {MAX_ATTEMPTS}: {landed}")
+                ctx.report.warn(_SITE_RETRY, "GRID_MOVED_RETRYING", f"attempt {attempt} of {MAX_ATTEMPTS}: {landed}")
                 continue
-            self._finish(landed)
+            self._finish(ctx, landed)
             return
-        self._fail(_SITE_KEPT_MOVING, "GRID_KEPT_MOVING", f"the grid changed under {MAX_ATTEMPTS} attempts in a row; nothing was written. Last: {last}")
+        self._fail(ctx, _SITE_KEPT_MOVING, "GRID_KEPT_MOVING", f"the grid changed under {MAX_ATTEMPTS} attempts in a row; nothing was written. Last: {last}")
 
-    def _attempt(self, home: Path, binary: Path, settings: Settings, version: str, scanner_id: str) -> Landed | str:
+    def _attempt(self, ctx: CollectionContext, home: Path, binary: Path, settings: Settings, version: str, scanner_id: str) -> Landed | str:
         """One read, scan, plan and write. Returns what landed, or (as text) why the grid moved and it must be redone."""
         run_key = str(uuid7())
         observed_at = datetime.now(UTC)
@@ -190,7 +216,7 @@ class GrypeCollector(CollectorBase):
             status = None
         verdict = database.age_outcome(status, observed_at, settings.database_max_age_days)
         if verdict != database.OK or db_dir is None:
-            return self._submit(plan.plan_unscanned(outcome=verdict, run_key=run_key, observed_at=observed_at, tool_version=version), scanner_id)
+            return self._submit(ctx, plan.plan_unscanned(outcome=verdict, run_key=run_key, observed_at=observed_at, tool_version=version), scanner_id)
 
         rows = reader.read_targets()
         systems = reader.read_operating_systems()
@@ -212,7 +238,7 @@ class GrypeCollector(CollectorBase):
                 try:
                     parsed = scan_document(binary, db_dir, sbom, scratch, expected_version=version, index=index, run=self.runner)
                 except ScanError as exc:
-                    self.record_warn(_SITE_DOCUMENT, "DOCUMENT_FAILED", f"{label}: {exc}", message_data={"document": label, "targets": len(target_ids)})
+                    ctx.report.warn(_SITE_DOCUMENT, "DOCUMENT_FAILED", f"{label}: {exc}", message_data={"document": label, "targets": len(target_ids)})
                     parsed = None
                 results.append(plan.DocumentResult(label, target_ids, parsed))
 
@@ -234,10 +260,11 @@ class GrypeCollector(CollectorBase):
             observed_at=observed_at,
             tool_version=version,
         )
-        return self._submit(planned, scanner_id, targets, findings, vulnerabilities)
+        return self._submit(ctx, planned, scanner_id, targets, findings, vulnerabilities)
 
     def _submit(
         self,
+        ctx: CollectionContext,
         planned: plan.Plan,
         scanner_id: str,
         targets: Sequence[plan.GridTarget] = (),
@@ -245,55 +272,61 @@ class GrypeCollector(CollectorBase):
         vulnerabilities: Sequence[plan.ExistingVulnerability] = (),
     ) -> Landed | str:
         try:
-            ctx = document.Context(
+            doc_context = document.Context(
                 scanner_id=scanner_id,
                 field_names=reader.field_names(),
                 known_ids=reader.known_ids(targets, findings, vulnerabilities),
                 existing_nodes=reader.read_nodes(planned),
             )
-            batch = document.build_document(planned, ctx)
+            batch = document.build_document(planned, doc_context)
         except document.StaleNodeError as exc:  # a node moved between the plan and reading it whole: read and plan again
             return str(exc)
-        result = self.submit_grift(batch, on_rejection="return")
+        result = ctx.submit_grift(batch, on_rejection="return")
         if result.errors:
             codes = [str(getattr(issue, "code", "?")) for issue in result.errors]
             detail = "; ".join(f"{getattr(issue, 'code', '?')}: {getattr(issue, 'message', '')}" for issue in result.errors[:5])
             if retryable(codes):
                 return detail
-            self.record_error(_SITE_REJECTED, "GRIFT_BATCH_REJECTED", detail)
+            ctx.report.error(_SITE_REJECTED, "GRIFT_BATCH_REJECTED", detail)
             raise GriftRejectedError(detail)
         return Landed(planned.run["outcome"], planned)
 
-    def _finish(self, landed: Landed) -> None:
+    def _finish(self, ctx: CollectionContext, landed: Landed) -> None:
         planned = landed.plan
         coverage = Counter(item.outcome for item in planned.coverage)
         resolved = sum(1 for patch in planned.patch_findings if patch.fields.get("status") == "resolved")
-        self.summary = (
+        summary = (
             f"Run {landed.outcome}: {coverage.get('scanned', 0)} scanned, {coverage.get('not-scanned', 0)} not scanned, "
             f"{coverage.get('failed', 0)} failed; {len(planned.mint_findings)} findings opened, {resolved} resolved, "
             f"{len(planned.mint_vulnerabilities)} vulnerabilities minted, {len(planned.unmapped)} unmapped matches."
         )[:400]
+        ctx.report.set_summary(summary)
         for unmapped in planned.unmapped[:20]:
-            self.record_warn(_SITE_UNMAPPED, "MATCH_UNMAPPED", f"{unmapped.vuln_id} on {unmapped.purl}: {unmapped.reason}")
+            ctx.report.warn(_SITE_UNMAPPED, "MATCH_UNMAPPED", f"{unmapped.vuln_id} on {unmapped.purl}: {unmapped.reason}")
         if landed.outcome != "ok":
-            self.record_warn(_SITE_NOT_CLEAN, "RUN_NOT_CLEAN", self.summary, message_data={"outcome": landed.outcome, "unmapped": len(planned.unmapped)})
-        self.record_info(
+            ctx.report.warn(_SITE_NOT_CLEAN, "RUN_NOT_CLEAN", summary, message_data={"outcome": landed.outcome, "unmapped": len(planned.unmapped)})
+        ctx.report.info(
             _SITE_FINISHED,
             "RUN_FINISHED",
-            self.summary,
+            summary,
             message_data={"outcome": landed.outcome, "run_key": planned.run["run_key"], "data_version": planned.run.get("data_version")},
         )
         if landed.outcome in FAILED_OUTCOMES:
-            raise GrypeScanError(self.summary)
+            raise GrypeScanError(summary)
+        if landed.outcome == "ok":
+            ctx.report.scope_done(INVENTORY_SCOPE, "complete")
+        else:
+            ctx.report.scope_done(INVENTORY_SCOPE, "partial", reason="scan_partial", message=summary)
 
-    def _fail(self, site: str, code: str, message: str) -> NoReturn:
+    def _fail(self, ctx: CollectionContext, site: str, code: str, message: str) -> NoReturn:
         """Record the error, set the summary, and end the run as failed."""
-        self.summary = message[:400]
-        self.record_error(site, code, message)
+        ctx.report.set_summary(message[:400])
+        ctx.report.error(site, code, message)
         raise GrypeScanError(message)
 
     @classmethod
-    def self_test(cls) -> CollectorSelfTestResult:
+    def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
+        # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
         home = resolve_home()
         settings: Settings | None = None

@@ -1,11 +1,11 @@
 {
   "metadata": {
     "grift_version": "1",
-    "spine_version": 1,
+    "spine_version": 2,
     "type_versions": {
-      "SCHEDULED_TARGET": 1,
-      "batch": 1,
-      "schedule": 1
+      "SCHEDULED_TARGET": 2,
+      "batch": 2,
+      "schedule": 3
     }
   },
   "_reserved": {},
@@ -25,6 +25,7 @@
           "format": "tap.grype.schedule-v0",
           "data": {
             "collector": "grype:grype",
+            "run_configuration": "01a2396c-6d67-76fd-b217-113fc8901337",
             "cron": "43 4 * * *",
             "cost_per_fire": "No credential and no network: a scan reads the grid and the installed database only. One fire runs Grype once per operating system over the packages and libraries on the grid and writes one batch."
           }
@@ -57,7 +58,7 @@
           },
           "edge": {
             "from_entity_id": "01a17424-cba6-7354-bdd1-1f2c6170eae4",
-            "to_entity_id": "a96db7d3-7283-552b-b2ae-ac2a1bea9bdf",
+            "to_entity_id": "01a2396c-6d67-76fd-b217-113fc8901337",
             "edge_type": "SCHEDULED_TARGET",
             "properties": {}
           }

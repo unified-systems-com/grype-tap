@@ -25,7 +25,9 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    # Pinned to tap v0.4.9 (86f9d918, 2026-11-24); Renovate does not track this pin.
-    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@86f9d918ad5ac2cce52225d3c5a4dd0596aab68e
+    # Pinned to unified-systems-com/tap v0.6.4 (85577c0c), the manifest floor: both collectors implement
+    # run(self, ctx) and report only through the run report, which first ships in 0.6.4. Move it with the
+    # floor; Renovate does not track this pin.
+    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@85577c0c3b2414da843ea72e54834b2ba097ef45
     with:
       plugin_slug: grype

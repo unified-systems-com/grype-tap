@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import tempfile
 from datetime import UTC, datetime
-from typing import NoReturn
+from typing import TYPE_CHECKING, ClassVar, NoReturn
 
 from tap_plugin.grype import database
 from tap_plugin.grype.binary_pin import PinError, load_pin
@@ -20,6 +20,7 @@ from tap_plugin.grype.home import resolve_home
 from tap_plugin.grype.installer import InstallError, host_platform, install
 from tap_plugin.grype.settings import SettingsError, load_settings, write_default_settings
 
+from tap_cares import NOT_CONFIGURABLE
 from tap_cares.collectors.base import CollectorBase
 from tap_cares.collectors.readiness import (
     CollectorReadinessStatus,
@@ -27,6 +28,10 @@ from tap_cares.collectors.readiness import (
     check_fail,
     check_pass,
 )
+
+if TYPE_CHECKING:
+    from tap_cares.collectors.config import CollectorConfig
+    from tap_cares.run_context import CollectionContext
 
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
 _SITE_STARTED = "1308"
@@ -52,55 +57,68 @@ class GrypeRefreshError(RuntimeError):
 
 
 class GrypeDatabaseRefreshCollector(CollectorBase):
-    def run(self) -> None:
-        self.declare_no_surfaces()
-        self.record_info(_SITE_STARTED, "RUN_STARTED", "Refreshing the pinned Grype binary and its advisory database.")
+    #: Nothing to configure on the grid (req-grype-run-configuration): the database's maximum age and mirror decide which
+    #: database is trusted, so they stay in the operator's ``<home>/settings.json`` and never become a grid value a user
+    #: can edit (req-grype-database-3). Its one configuration is seeded in ``grift/run_configuration.grift.json``.
+    RUN_CONFIGURATION = NOT_CONFIGURABLE
+    #: One refresh at a time: two would race to stage and swap the same database (``database.refresh`` also holds the
+    #: exclusive lock, so a second one ends REFRESH_BLOCKED rather than corrupting it).
+    OVERLAP_WITHIN_CONFIGURATION: ClassVar[bool] = False
+    OVERLAP_ACROSS_CONFIGURATIONS: ClassVar[bool] = False
+
+    def run(self, ctx: CollectionContext) -> None:
+        # It writes nothing to the grid and reads no listing surface: no scopes, no surfaces (req-tap-cares-run-conclusion-2).
+        ctx.report.declare_no_scopes()
+        ctx.declare_no_surfaces()
+        ctx.report.info(_SITE_STARTED, "RUN_STARTED", "Refreshing the pinned Grype binary and its advisory database.")
         home = resolve_home()
         try:
             write_default_settings(home)
             settings = load_settings(home)
         except SettingsError as exc:
-            self._fail(_SITE_SETTINGS, "SETTINGS_INVALID", f"settings.json is not usable; nothing was fetched: {exc}")
+            self._fail(ctx, _SITE_SETTINGS, "SETTINGS_INVALID", f"settings.json is not usable; nothing was fetched: {exc}")
         except OSError as exc:
-            self._fail(_SITE_HOME, "HOME_UNWRITABLE", f"{home} cannot be written; nothing was fetched: {exc}")
+            self._fail(ctx, _SITE_HOME, "HOME_UNWRITABLE", f"{home} cannot be written; nothing was fetched: {exc}")
         try:
             binary = install(home, load_pin(), platform=host_platform())
         except (PinError, InstallError, OSError) as exc:
-            self._fail(_SITE_BINARY, "BINARY_INSTALL_FAILED", f"the pinned Grype binary could not be placed: {exc}")
+            self._fail(ctx, _SITE_BINARY, "BINARY_INSTALL_FAILED", f"the pinned Grype binary could not be placed: {exc}")
         try:
             result = database.refresh(home, settings, binary)
         except database.Busy as exc:
-            self._fail(_SITE_BUSY, "REFRESH_BLOCKED", f"the database is in use, so it was not refreshed: {exc}")
+            self._fail(ctx, _SITE_BUSY, "REFRESH_BLOCKED", f"the database is in use, so it was not refreshed: {exc}")
         except (database.DatabaseError, OSError) as exc:
-            self._fail(_SITE_DATABASE, "DATABASE_REFRESH_FAILED", f"the database was not refreshed; the installed one is untouched: {exc}")
+            self._fail(ctx, _SITE_DATABASE, "DATABASE_REFRESH_FAILED", f"the database was not refreshed; the installed one is untouched: {exc}")
         for warning in result.warnings:
-            self.record_warn(_SITE_WARNING, "REFRESH_WARNING", warning)
+            ctx.report.warn(_SITE_WARNING, "REFRESH_WARNING", warning)
         age = database.age_outcome(result.status, datetime.now(UTC), settings.database_max_age_days)
         built = result.status.built.isoformat()
-        self.summary = f"Database {result.outcome}: {result.status.data_version}, built {built}."[:400]
+        summary = f"Database {result.outcome}: {result.status.data_version}, built {built}."[:400]
         if age != database.OK:
-            self.summary = f"{self.summary[:300]} It is older than {settings.database_max_age_days} days, so scans will end db-stale."
-            self.record_warn(
+            summary = f"{summary[:300]} It is older than {settings.database_max_age_days} days, so scans will end db-stale."
+            ctx.report.warn(
                 _SITE_STALE,
                 "DATABASE_STALE",
-                self.summary,
+                summary,
                 message_data={"data_version": result.status.data_version, "built": built, "max_age_days": settings.database_max_age_days},
             )
-        self.record_info(
+        ctx.report.info(
             _SITE_FINISHED,
             "RUN_FINISHED",
-            self.summary,
+            summary,
             message_data={"outcome": result.outcome, "data_version": result.status.data_version, "built": built},
         )
+        ctx.report.set_summary(summary)
 
-    def _fail(self, site: str, code: str, message: str) -> NoReturn:
+    def _fail(self, ctx: CollectionContext, site: str, code: str, message: str) -> NoReturn:
         """Record the error, set the summary, and end the run as failed."""
-        self.summary = message[:400]
-        self.record_error(site, code, message)
+        ctx.report.set_summary(message[:400])
+        ctx.report.error(site, code, message)
         raise GrypeRefreshError(message)
 
     @classmethod
-    def self_test(cls) -> CollectorSelfTestResult:
+    def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
+        # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
         home = resolve_home()
         try:

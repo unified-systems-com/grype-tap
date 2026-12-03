@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import tomllib
-import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -20,6 +19,9 @@ from tap_plugin.grype.collectors import refresh as mod
 from tap_plugin.grype.home import HOME_ENV
 from tap_plugin.grype.installer import InstallError
 
+from tap_cares.run_context import CollectionContext
+from tap_cares.tests.fakes import fake_config
+
 PACKAGE = Path(mod.__file__).parent.parent
 BINARY = Path("/home/nonroot/.local/share/tap/grype/bin/grype-v0.120.1")
 
@@ -28,11 +30,25 @@ def status(built: datetime) -> database.DbStatus:
     return database.DbStatus(schema_version="v6.1.10", built=built, source="https://grype.anchore.io/")
 
 
-def make() -> mod.GrypeDatabaseRefreshCollector:
-    instance = mod.GrypeDatabaseRefreshCollector.__new__(mod.GrypeDatabaseRefreshCollector)
-    instance.results = {"info": [], "warn": [], "error": []}
-    instance._produced_batches, instance._surfaces, instance._surfaces_declared, instance.summary = [], [], False, ""
-    return instance
+class Harness:
+    """One collector and the run context core would hand it (req-tap-cares-run-report): run it, read the report."""
+
+    def __init__(self) -> None:
+        self.collector = mod.GrypeDatabaseRefreshCollector(fake_config())
+        self.ctx = CollectionContext(
+            self.collector.config, collector_class=mod.GrypeDatabaseRefreshCollector, registry_key="grype:database_refresh"
+        )
+
+    def run(self) -> None:
+        self.collector.run(self.ctx)
+
+    @property
+    def summary(self) -> str:
+        return self.ctx.report.summary
+
+
+def make() -> Harness:
+    return Harness()
 
 
 @pytest.fixture
@@ -60,8 +76,8 @@ def calls(monkeypatch) -> list[str]:
     return seen
 
 
-def codes(instance: mod.GrypeDatabaseRefreshCollector, level: str) -> list[str]:
-    return [entry["message_code"] for entry in instance.results[level]]
+def codes(instance: Harness, level: str) -> list[str]:
+    return [entry["message_code"] for entry in instance.ctx.report.entries(level)]
 
 
 class TestRun:
@@ -69,7 +85,8 @@ class TestRun:
         instance = make()
         instance.run()
         assert calls == ["install", "refresh"]
-        assert instance._produced_batches == [] and instance._surfaces_declared is True
+        assert instance.ctx.produced_batches == [] and instance.ctx.surfaces_declared is True
+        assert instance.ctx.report.declared == "none"
         assert codes(instance, "info") == ["RUN_STARTED", "RUN_FINISHED"]
         assert instance.summary.startswith("Database installed: v6.1.10@")
         assert (home / "settings.json").exists()  # the operator's defaults are written once, never over a choice
@@ -157,7 +174,7 @@ class TestFailures:
 
 class TestSelfTest:
     def test_a_healthy_home_passes(self, home) -> None:
-        result = mod.GrypeDatabaseRefreshCollector.self_test()
+        result = mod.GrypeDatabaseRefreshCollector.self_test(fake_config())
         assert not [c for c in result.checks if c.is_failure], result
         assert {c.code for c in result.checks} >= {"HOME_WRITABLE", "SETTINGS_VALID", "BINARY_PIN_VALID", "BINARY_EGRESS_HOSTS", "DATABASE_EGRESS_HOSTS"}
 
@@ -167,7 +184,7 @@ class TestSelfTest:
         victim = tmp_path / "victim"
         victim.write_text("keep me")
         (home / ".self-test-link").symlink_to(victim)
-        result = mod.GrypeDatabaseRefreshCollector.self_test()
+        result = mod.GrypeDatabaseRefreshCollector.self_test(fake_config())
         assert "HOME_WRITABLE" in {c.code for c in result.checks}
         assert (home / ".self-test").read_text() == "an operator's file" and victim.read_text() == "keep me"
         assert sorted(p.name for p in home.iterdir()) == [".self-test", ".self-test-link"]  # and it left nothing behind
@@ -184,13 +201,13 @@ class TestSelfTest:
     def test_bad_settings_are_named(self, home) -> None:
         home.mkdir(parents=True)
         (home / "settings.json").write_text('{"nope": 1}')
-        failed = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test().checks if c.is_failure}
+        failed = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test(fake_config()).checks if c.is_failure}
         assert "SETTINGS_INVALID" in failed
 
     def test_a_mirror_removes_the_database_egress_but_not_the_binary_egress(self, home) -> None:
         home.mkdir(parents=True)
         (home / "settings.json").write_text(json.dumps({"database_mirror": "/srv/grype-mirror"}))
-        codes_ = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test().checks}
+        codes_ = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test(fake_config()).checks}
         assert "DATABASE_MIRROR" in codes_ and "DATABASE_EGRESS_HOSTS" not in codes_
         assert "BINARY_EGRESS_HOSTS" in codes_  # the binary is still fetched from GitHub when it is missing, mirror or not
 
@@ -204,15 +221,34 @@ class TestRegistrationAndSchedule:
         manifest = tomllib.loads((PACKAGE / "tap-plugin.toml").read_text())
         assert manifest["grift"]["schedule"] == "grift/schedule.grift.json"
 
-    def test_the_schedule_targets_the_registered_collector_daily_and_off_the_hour(self) -> None:
-        from tap_cares.registry import NAMESPACE_COLLECTOR
-
+    def test_the_schedule_targets_the_refresh_run_configuration_daily_and_off_the_hour(self) -> None:
         document = json.loads((PACKAGE / "grift" / "schedule.grift.json").read_text())
         batch = document["batches"][0]
         (schedule,) = batch["nodes"]
         (edge,) = batch["edges"]
         assert edge["edge"]["edge_type"] == "SCHEDULED_TARGET"
         assert edge["edge"]["from_entity_id"] == schedule["entity"]["entity_id"]
-        assert edge["edge"]["to_entity_id"] == str(uuid.uuid5(NAMESPACE_COLLECTOR, "grype:database_refresh"))
+        # tap 0.6.0: a schedule targets a run configuration, never the collector (req-tap-cares-runconfig-selection-1).
+        assert edge["edge"]["to_entity_id"] == seeded_configuration("grype:database_refresh")
         assert schedule["node"]["cron_expression"] == "17 2 * * *" and schedule["node"]["max_active_runs"] == 1
-        assert batch["batch_node"]["description_json"]["data"]["collector"] == "grype:database_refresh"
+        data = batch["batch_node"]["description_json"]["data"]
+        assert data["collector"] == "grype:database_refresh" and data["run_configuration"] == edge["edge"]["to_entity_id"]
+
+    def test_the_collector_declares_it_has_nothing_to_configure_and_never_overlaps(self) -> None:
+        from tap_cares import NOT_CONFIGURABLE
+        from tap_cares.run_configuration import check_declaration
+
+        cls = mod.GrypeDatabaseRefreshCollector
+        assert cls.RUN_CONFIGURATION is NOT_CONFIGURABLE and not hasattr(cls, "CONFIG_SCHEMA")
+        assert cls.OVERLAP_WITHIN_CONFIGURATION is False and cls.OVERLAP_ACROSS_CONFIGURATIONS is False
+        assert not check_declaration(cls).configurable
+
+
+def seeded_configuration(registry_key: str) -> str:
+    """The id of the one not-configurable run configuration the plugin's seed ships for ``registry_key``."""
+    batch = json.loads((PACKAGE / "grift" / "run_configuration.grift.json").read_text())["batches"][0]
+    (edge,) = [e for e in batch["edges"] if e["edge"]["to_key"]["key"]["collector_registry"] == registry_key]
+    (node,) = [n for n in batch["nodes"] if n["entity"]["entity_id"] == edge["edge"]["from_entity_id"]]
+    assert node["node"]["configurability"] == "not_configurable" and node["node"]["settings"] == {}
+    assert edge["edge"]["edge_type"] == "CONFIGURES" and edge["edge"]["to_key"]["entity_type"] == "collector"
+    return node["entity"]["entity_id"]
