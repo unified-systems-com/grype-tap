@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/unified-systems-com/grype-tap/compare/v0.1.3...v0.2.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* requires tap 0.6.4, compliance_core 0.9.1 and computing_core 0.13.0. Schedules seeded by an earlier release targeted the collectors directly and must be reloaded.
+
+### Features
+
+* cut over both grype collectors to the run report (tap[#1447](https://github.com/unified-systems-com/grype-tap/issues/1447)) ([883a0d8](https://github.com/unified-systems-com/grype-tap/commit/883a0d8e150821c04a150ff64adc419754c50bf4))
+* cut over to tap v0.6.4: run configurations, GRIFT floors, dependency pins ([c3688a5](https://github.com/unified-systems-com/grype-tap/commit/c3688a5f703657d8c3fb798fda7c61d84f3e1f81))
+
 ## [0.1.3](https://github.com/unified-systems-com/grype-tap/compare/v0.1.2...v0.1.3) (2026-11-25)
 
 
