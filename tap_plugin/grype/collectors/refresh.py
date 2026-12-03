@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import tempfile
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, ClassVar, NoReturn
 
 from tap_plugin.grype import database
 from tap_plugin.grype.binary_pin import PinError, load_pin
@@ -20,6 +20,7 @@ from tap_plugin.grype.home import resolve_home
 from tap_plugin.grype.installer import InstallError, host_platform, install
 from tap_plugin.grype.settings import SettingsError, load_settings, write_default_settings
 
+from tap_cares import NOT_CONFIGURABLE
 from tap_cares.collectors.base import CollectorBase
 from tap_cares.collectors.readiness import (
     CollectorReadinessStatus,
@@ -29,6 +30,7 @@ from tap_cares.collectors.readiness import (
 )
 
 if TYPE_CHECKING:
+    from tap_cares.collectors.config import CollectorConfig
     from tap_cares.run_context import CollectionContext
 
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
@@ -55,6 +57,15 @@ class GrypeRefreshError(RuntimeError):
 
 
 class GrypeDatabaseRefreshCollector(CollectorBase):
+    #: Nothing to configure on the grid (req-grype-run-configuration): the database's maximum age and mirror decide which
+    #: database is trusted, so they stay in the operator's ``<home>/settings.json`` and never become a grid value a user
+    #: can edit (req-grype-database-3). Its one configuration is seeded in ``grift/run_configuration.grift.json``.
+    RUN_CONFIGURATION = NOT_CONFIGURABLE
+    #: One refresh at a time: two would race to stage and swap the same database (``database.refresh`` also holds the
+    #: exclusive lock, so a second one ends REFRESH_BLOCKED rather than corrupting it).
+    OVERLAP_WITHIN_CONFIGURATION: ClassVar[bool] = False
+    OVERLAP_ACROSS_CONFIGURATIONS: ClassVar[bool] = False
+
     def run(self, ctx: CollectionContext) -> None:
         # It writes nothing to the grid and reads no listing surface: no scopes, no surfaces (req-tap-cares-run-conclusion-2).
         ctx.report.declare_no_scopes()
@@ -106,7 +117,8 @@ class GrypeDatabaseRefreshCollector(CollectorBase):
         raise GrypeRefreshError(message)
 
     @classmethod
-    def self_test(cls) -> CollectorSelfTestResult:
+    def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
+        # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
         home = resolve_home()
         try:

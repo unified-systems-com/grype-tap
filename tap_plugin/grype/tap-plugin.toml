@@ -1,6 +1,6 @@
 manifest_version = "0"
 plugin_version = "0.1.3" # x-release-please-version
-requires_tap = ">=0.4.9"
+requires_tap = ">=0.6.4"  # both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
 slug = "grype"
 name = "TAP Grype"
 description = "A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid."
@@ -26,10 +26,13 @@ depends_on = [
 status = "uses-nonvalidated"
 reason = "Grype is a Go binary using Go's standard crypto, not the validated OpenSSL provider. It is placed out of band, so the crypto-BOM scan cannot observe it. The scan runs with network access disabled; only the database refresh opens a connection. A FIPS deployment waives per plugin in the boot profile."
 
-# Seeded data this plugin ships: the schedule that fires the database refresh, the scanner node every run belongs to, and
-# the schedule that fires the scan. The schedule-grift-targets guard
-# verifies the SCHEDULED_TARGET edge resolves to the registered collector.
+# Seeded data this plugin ships: each collector's one not-configurable run configuration, the schedule that fires the
+# database refresh, the scanner node every run belongs to, and the schedule that fires the scan. Each schedule targets
+# its collector's run configuration (tap 0.6.0, req-tap-cares-runconfig-selection); the schedule-grift-targets guard
+# verifies every SCHEDULED_TARGET resolves to a seeded configuration that CONFIGURES a registered collector. The run
+# configurations come first, so the schedules' edges land on rows that already exist.
 [grift]
+run_configuration = "grift/run_configuration.grift.json"
 schedule = "grift/schedule.grift.json"
 scanner = "grift/scanner.grift.json"
 scan_schedule = "grift/scan_schedule.grift.json"
@@ -37,4 +40,4 @@ scan_schedule = "grift/scan_schedule.grift.json"
 [[boot.records]]
 name = "ci"
 description = "RESERVED NAME (req-boot-bootstrap-ci-record): the stack this plugin's own tests run in - depends_on closure + self, offline, credential-free. The consumer flips self to editable."
-sha256 = "81342ae892ecd7c9494debf10d41a08f5d724911db1ef18bcc6c0b70fd417c7b"
+sha256 = "ef2a7b6daf676faa86147953748fdde374e983ece4ee28758de6359e89420d31"

@@ -10,6 +10,7 @@
 | Display name | TAP Grype |
 | Description | A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid. |
 | Kind | Leaf plugin: consumes computing_core (packages, libraries, operating systems, and the SBOM builder) and compliance_core (vulnerability, scanner, scan run and finding types); consumed by nothing in v0. |
+| Requires | TAP `>=0.6.4` (`requires_tap`): the run report both collectors use first ships in 0.6.4, and 0.6.0 brought the run configurations each collector declares (`req-grype-run-configuration`). The `ci` boot record pins compliance_core `v0.9.1` and computing_core `v0.13.0`, their first releases on that floor. The plugin ships no migrations, so the 0.6.0 reset to one `0001_baseline` per chain leaves it nothing to rebase. |
 
 **Default dimensions.** This plugin ships no TAP-managed node or edge types of its own: every node and edge it writes is compliance_core's, so it stamps no dimension vocabulary.
 
@@ -48,6 +49,7 @@ Five consequences shape v0:
 | req-grype-database | [The Advisory Database](#the-advisory-database) | In Development | Own daily refresh collector with an operator mirror fallback; scans never fetch; the age rule ends a run `db-stale` or `db-unavailable` |
 | req-grype-collector | [The Whole-Grid Collector](#the-whole-grid-collector) | In Development | `grype:grype`: per-operating-system SBOMs from computing_core's builder, native JSON, fail closed, per-run scratch |
 | req-grype-trigger | [Own Schedule And Its Guards](#own-schedule-and-its-guards) | Proposed | Seeded daily schedule; skips with no run node while upstream writes; names the upstream jobs it read; the actor and its write permission |
+| req-grype-run-configuration | [Run Configurations](#run-configurations) | In Development | Both collectors declare `NOT_CONFIGURABLE` and no overlap; each one's configuration is seeded by this plugin, and the schedules target those configurations |
 | req-grype-vulnerability | [Vulnerabilities, Minted And Patched](#vulnerabilities-minted-and-patched) | In Development | CVE-keyed with the GHSA as alias, alias-aware lookup, partial patches only, null never false |
 | req-grype-finding | [The Finding](#the-finding) | In Development | Keyed by vulnerability and target, under source `grype`; fixed versions on the edge; correlation by graph |
 | req-grype-lifecycle | [Findings Resolve Only What Was Scanned](#findings-resolve-only-what-was-scanned) | Proposed | Resolve, reopen, reported by the run that opens it, net-new derived |
@@ -172,7 +174,7 @@ The collector runs on its own seeded schedule rather than a consumer's, because 
 
 #### Implementation
 
-This plugin's GRIFT (`grift/schedule.grift.json`, declared under `[grift]`) seeds two tap_cares `schedule` nodes: one targeting `grype:grype` (default cron `43 4 * * *`, off the hour, after the refresh) and the refresh schedule of `req-grype-database`. Both are user-editable and `max_active_runs` 1, and the `schedule-grift-targets` guard verifies their targets.
+This plugin's GRIFT (`grift/scan_schedule.grift.json` and `grift/schedule.grift.json`, declared under `[grift]`) seeds two tap_cares `schedule` nodes: one firing `grype:grype` (default cron `43 4 * * *`, off the hour, after the refresh) and the refresh schedule of `req-grype-database`. Since TAP 0.6.0 a schedule's `SCHEDULED_TARGET` names a run configuration, not a collector (`req-tap-cares-runconfig-selection-1`), so each targets its collector's seeded configuration (`req-grype-run-configuration`). Both are user-editable and `max_active_runs` 1, and the `schedule-grift-targets` guard verifies that each target is a seeded configuration that `CONFIGURES` a registered collector.
 
 **Skip while another collection job runs.** Ruled 2026-10-25 (George, Q25a): a fire that finds any other collection job running does not scan. tap_cares has no declared-outputs API from which an upstream set could be derived, and none is invented (the earlier wording asked for one and failed closed without it). The collector checks at the start of its run, excluding its own job: with another job `running` (queued or executing, `req-tap-cares-run-collection-job`) it records a `SKIPPED_OTHER_JOB_RUNNING` warning naming that job, sets a summary beginning `Skipped:`, writes no run node and returns, so the collection job itself ends successful and says why in its summary. This differs from a scheduler-finalized skip (`ScheduleFire` status `SKIPPED`), which only the scheduler's own `max_active_runs` check can produce and which a plugin cannot extend without a core change. A torn read of computing_core must never mint findings or mark targets current: a collector that is writing the rows this scan reads is a running job, so the skip covers it, and so does an unrelated job, at the cost of an occasional unneeded skip; the next day's fire scans. Status alone decides, however long a row has been `running`: a row left behind by a dead worker is core's to close (the run mop-up abandons a `running` job whose task is dead), and an age of this plugin's own would let a scan run beside a genuinely long inventory collection. The skip ends the collection job successful on purpose (`status` and `conclusion` both `complete`, `req-tap-cares-run-conclusion`; it declares no scopes, since it was asked to do nothing), with the reason in its summary and a warning: a job that fails every day for a benign overlap would train its readers to ignore failures. The guard is checked once at the start; so that a collector that begins afterwards cannot leave a scan made from a torn read, the targets, their operating-system associations and the operating systems' own properties (which go into the SBOM) are read again after the scan, and any difference sends the run back to the start (the same bounded retry as a version conflict).
 
@@ -190,8 +192,28 @@ This plugin's GRIFT (`grift/schedule.grift.json`, declared under `[grift]`) seed
 | req-grype-trigger-2 | Skips While Another Job Runs | Proposed | With another collection job running, the fire's collection job ends `complete` / `complete`, declaring no scopes, with a summary beginning `Skipped:` that names it, and no run node is written. | Built and shown through `run_collection` (`tests/test_collector.py` `test_another_running_collection_job_skips_the_fire_and_writes_nothing`, and that a job is never its own blocker). |
 | req-grype-trigger-3 | Source Recorded | Backlog | Every run's collection job names the upstream jobs whose rows it read. | Moot under the any-running-job rule (Q25a): there is no derived upstream set to name. Kept as Backlog in case tap_cares later exposes declared outputs. |
 | req-grype-trigger-4 | Actor Can Write | Proposed | The collector's actor is named and demonstrably writes the compliance_core types and reads the computing_core rows. | Proved at first light. |
-| req-grype-trigger-5 | One Active Run | Proposed | A second fire while a run is active does not start a second run. | |
+| req-grype-trigger-5 | One Active Run | Proposed | A second fire while a run is active does not start a second run. | Both collectors declare `OVERLAP_WITHIN_CONFIGURATION = False` (`req-grype-run-configuration-1`), so core refuses and records a second run at admission (`req-tap-cares-runconfig-concurrency`). Not shown here: a second fire against a running one. |
 | req-grype-trigger-6 | No Authored Upstream List | Proposed | The skip rule names no collector: it reads the state of every other collection job, so no list exists to go stale. | Replaces the derived-upstream-set criterion (Q25a, 2026-10-25). |
+
+### Run Configurations
+----
+RID: `req-grype-run-configuration`
+
+Status: `In Development`
+
+Every TAP collector declares, in code, whether it has settings a run configuration carries (`req-tap-cares-runconfig-schema`, TAP 0.6.0). Neither grype collector has any. What decides which database is trusted (`database_max_age_days`, `database_mirror`) stays in the operator's `<home>/settings.json` on purpose: a value on a user-editable grid node would let anyone who can edit that node redirect the collector (`req-grype-database`). And a scan covers every live package and library, so there is nothing to choose per run.
+
+#### Implementation
+
+`GrypeCollector` and `GrypeDatabaseRefreshCollector` each declare `RUN_CONFIGURATION = NOT_CONFIGURABLE`, `OVERLAP_WITHIN_CONFIGURATION = False` and `OVERLAP_ACROSS_CONFIGURATIONS = False`. Two scans at once would plan the same findings and race to write them. Two refreshes would race to stage and swap one database, which the exclusive database lock already turns into `REFRESH_BLOCKED`. `grift/run_configuration.grift.json`, declared first under `[grift]` so it imports before the schedules, seeds each collector's one configuration: an author-minted UUIDv7, `configurability` `not_configurable`, `settings` `{}`, no `secret_ref`, and a `CONFIGURES` edge that names the collector by its natural key (`to_key` on `collector_registry`). The schedules target these two ids. Each `self_test(cls, config)` receives that configuration and has nothing in it to check; its checks are the home, the settings file, the pin and the database, as before.
+
+#### Acceptance Criteria
+
+| ACID | Title | Status | Description | Notes |
+| --- | --- | :---: | --- | --- |
+| req-grype-run-configuration-1 | Declared, Not Inferred | Implemented | Both collector classes declare `RUN_CONFIGURATION = NOT_CONFIGURABLE` and both overlap booleans `False`, and registration accepts them. | `tests/test_refresh_collector.py` `test_the_collector_declares_it_has_nothing_to_configure_and_never_overlaps`; registration is exercised by every `run_collection` test. |
+| req-grype-run-configuration-2 | One Seeded Configuration Each | Implemented | Imported as grype's seed, the bundle leaves exactly one `not_configurable` configuration with `settings` `{}` that `CONFIGURES` each registered grype collector. | `tests/test_collector.py` `test_the_run_configuration_seed_configures_each_registered_collector_once`; every `run_collection` test runs with it. |
+| req-grype-run-configuration-3 | Schedules Target The Configurations | Implemented | The refresh schedule's `SCHEDULED_TARGET` is the refresh collector's seeded configuration, and the scan schedule's is the scan collector's. | `test_the_schedule_targets_the_refresh_run_configuration_daily_and_off_the_hour`, `test_the_scan_schedule_targets_the_scan_run_configuration_and_runs_after_the_refresh`. |
 
 ### Vulnerabilities, Minted And Patched
 ----

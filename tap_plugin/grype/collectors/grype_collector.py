@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 from uuid import uuid7
 
 from tap_plugin.computing_core.sbom.builder import build_cyclonedx
@@ -30,6 +30,7 @@ from tap_plugin.grype.home import resolve_home
 from tap_plugin.grype.scan import ScanError, scan_document, scratch_dir
 from tap_plugin.grype.settings import Settings, SettingsError, load_settings
 
+from tap_cares import NOT_CONFIGURABLE
 from tap_cares.collectors.base import CollectorBase
 from tap_cares.collectors.readiness import (
     CollectorReadinessStatus,
@@ -44,6 +45,7 @@ from tap_cares.run_report import Scope
 from tap_cares.runs import RunStatus
 
 if TYPE_CHECKING:
+    from tap_cares.collectors.config import CollectorConfig
     from tap_cares.run_context import CollectionContext
 
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
@@ -146,6 +148,13 @@ def target_signature(
 
 
 class GrypeCollector(CollectorBase):
+    #: Nothing to configure on the grid (req-grype-run-configuration): a scan covers every live package and library, and
+    #: the settings it reads are the operator's file (req-grype-database-3). Its one configuration is seeded in
+    #: ``grift/run_configuration.grift.json``.
+    RUN_CONFIGURATION = NOT_CONFIGURABLE
+    #: One scan at a time: two scans over the same grid would plan the same findings and race to write them.
+    OVERLAP_WITHIN_CONFIGURATION: ClassVar[bool] = False
+    OVERLAP_ACROSS_CONFIGURATIONS: ClassVar[bool] = False
     #: The seam tests replace with a fake Grype; production runs the real binary.
     runner: Runner = staticmethod(run_command)  # type: ignore[assignment]
 
@@ -316,7 +325,8 @@ class GrypeCollector(CollectorBase):
         raise GrypeScanError(message)
 
     @classmethod
-    def self_test(cls) -> CollectorSelfTestResult:
+    def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
+        # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
         home = resolve_home()
         settings: Settings | None = None

@@ -12,7 +12,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,10 +21,10 @@ import pytest
 import tap_plugin.compliance_core.models  # noqa: F401 - trigger model registration
 import tap_plugin.computing_core.models  # noqa: F401
 
-from tap_cares.collectors.base import CollectorBase
 from tap_cares.models import CollectionJob, Collector
-from tap_cares.tests.fakes import diagnostics, report_summary
+from tap_cares.tests.fakes import diagnostics, fake_config, report_summary
 from tap_cares.registry import reconcile_collector_nodes
+from tap_cares.run_context import CollectionContext
 from tap_cares.services import run_collection
 from tap_grid.grift import grift_import
 from tap_grid.models import Edge, Entity
@@ -124,8 +123,25 @@ def seed_packages(recording: str) -> dict[str, Entity]:
     return seen
 
 
+def seed_run_configurations() -> None:
+    """Import the plugin's own run-configuration seed the way boot does: as grype's seed (``plugin_seed_scope``).
+
+    tap 0.6.0 runs every collection with a configuration (req-tap-cares-runconfig-selection-2), and a not-configurable
+    collector's one configuration may come only from its own plugin's seed (req-tap-cares-runconfig-not-configurable-2).
+    """
+    from tap_cares.models import RunConfiguration
+    from tap_grid.seed_scope import plugin_seed_scope
+
+    if RunConfiguration.objects.exists():
+        return
+    with plugin_seed_scope("grype"):
+        seeded = grift_import(json.loads((PACKAGE_DIR / "grift" / "run_configuration.grift.json").read_text(encoding="utf-8")))
+    assert seeded.success, seeded.errors
+
+
 def collect() -> CollectionJob:
     reconcile_collector_nodes()
+    seed_run_configurations()
     job = run_collection(Collector.objects.get(collector_registry="grype:grype"))
     job.refresh_from_db()
     return job
@@ -221,7 +237,7 @@ class TestGuards:
         assert fake.scans() == [] and runs().count() == 0 and findings().count() == 0
 
     def test_the_in_run_version_gate_holds_if_the_binary_changes_after_the_readiness_phase(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(mod.GrypeCollector, "self_test", classmethod(lambda cls: mod.CollectorSelfTestResult.from_checks([mod.check_pass("X", "ok")], summary="x")))
+        monkeypatch.setattr(mod.GrypeCollector, "self_test", classmethod(lambda cls, config: mod.CollectorSelfTestResult.from_checks([mod.check_pass("X", "ok")], summary="x")))
         fake = use(monkeypatch, FakeGrype(self.recording, version="0.0.1"))
         job = collect()
         assert job.status == "failed" and codes(job, "error") == ["BINARY_VERSION_MISMATCH"]
@@ -256,7 +272,7 @@ class TestGuards:
 
     def test_a_stale_or_missing_database_is_a_readiness_warning_not_a_block(self, monkeypatch: pytest.MonkeyPatch) -> None:
         use(monkeypatch, FakeGrype(self.recording, built=datetime.now(UTC) - timedelta(days=9)))
-        checks = {c.code: c for c in mod.GrypeCollector.self_test().checks}
+        checks = {c.code: c for c in mod.GrypeCollector.self_test(fake_config()).checks}
         assert checks["DATABASE_DB_STALE"].status.value == "warn" and not checks["DATABASE_DB_STALE"].is_failure
 
     def test_a_refresh_holding_the_database_stops_the_scan(self) -> None:
@@ -301,7 +317,7 @@ class TestTheGridMoving:
 
     def refuse(self, monkeypatch: pytest.MonkeyPatch, code: str, times: int) -> list[int]:
         """Make the first ``times`` submissions come back refused with ``code``; later ones go through."""
-        real = CollectorBase.submit_grift
+        real = CollectionContext.submit_grift
         attempts: list[int] = []
 
         def submit(self: Any, doc: Any, **kwargs: Any) -> Any:
@@ -310,7 +326,7 @@ class TestTheGridMoving:
                 return SimpleNamespace(errors=[SimpleNamespace(code=code, message=f"{code} (test)")])
             return real(self, doc, **kwargs)
 
-        monkeypatch.setattr(CollectorBase, "submit_grift", submit)
+        monkeypatch.setattr(CollectionContext, "submit_grift", submit)
         return attempts
 
     def test_a_refusal_because_the_grid_moved_is_read_and_planned_again_and_then_lands(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -393,24 +409,37 @@ class TestSeedsAndRegistration:
         assert scanner.name == "Grype" and scanner.configuration == {"staleness_hours": 48}
         assert dimension_view(Entity.objects.get(pk=scanner.entity_id)) == {"compliance": "scanner"}
 
-    def test_the_scan_schedule_targets_the_registered_collector_and_runs_after_the_refresh(self) -> None:
-        from tap_cares.registry import NAMESPACE_COLLECTOR
-
+    def test_the_scan_schedule_targets_the_scan_run_configuration_and_runs_after_the_refresh(self) -> None:
         batch = json.loads((PACKAGE_DIR / "grift" / "scan_schedule.grift.json").read_text(encoding="utf-8"))["batches"][0]
         (edge,) = batch["edges"]
-        assert edge["edge"]["to_entity_id"] == str(uuid.uuid5(NAMESPACE_COLLECTOR, "grype:grype"))
+        configurations = json.loads((PACKAGE_DIR / "grift" / "run_configuration.grift.json").read_text(encoding="utf-8"))["batches"][0]
+        (configures,) = [e for e in configurations["edges"] if e["edge"]["to_key"]["key"]["collector_registry"] == "grype:grype"]
+        assert edge["edge"]["to_entity_id"] == configures["edge"]["from_entity_id"]  # tap 0.6.0: the configuration, not the collector
         (schedule,) = batch["nodes"]
         assert schedule["node"]["cron_expression"] == "43 4 * * *" and schedule["node"]["max_active_runs"] == 1
         refresh = json.loads((PACKAGE_DIR / "grift" / "schedule.grift.json").read_text(encoding="utf-8"))["batches"][0]["nodes"][0]
         assert refresh["node"]["cron_expression"] == "17 2 * * *"  # 02:17 refresh, 04:43 scan
 
+    def test_the_run_configuration_seed_configures_each_registered_collector_once(self) -> None:
+        from tap_cares.models import RunConfiguration
+
+        reconcile_collector_nodes()
+        seed_run_configurations()
+        for key in ("grype:grype", "grype:database_refresh"):
+            collector = Collector.objects.get(collector_registry=key)
+            (configuration,) = [
+                RunConfiguration.objects.get(entity_id=edge.from_entity_id)
+                for edge in Edge.objects.filter(edge_type="CONFIGURES", to_entity_id=collector.entity_id)
+            ]
+            assert configuration.configurability == "not_configurable" and configuration.settings == {}
+
     def test_the_self_test_names_what_is_missing(self, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         use(monkeypatch, FakeGrype("{}", version="0.0.1"))
-        failed = {c.code for c in mod.GrypeCollector.self_test().checks if c.is_failure}
+        failed = {c.code for c in mod.GrypeCollector.self_test(fake_config()).checks if c.is_failure}
         assert {"BINARY_VERSION_MISMATCH", "SCANNER_MISSING"} <= failed
         seed_scanner()
         use(monkeypatch, FakeGrype("{}"))
-        assert not [c for c in mod.GrypeCollector.self_test().checks if c.is_failure]
+        assert not [c for c in mod.GrypeCollector.self_test(fake_config()).checks if c.is_failure]
 
     def test_the_collector_is_registered_with_a_literal_scope_and_key(self) -> None:
         source = (PACKAGE_DIR / "apps.py").read_text(encoding="utf-8")

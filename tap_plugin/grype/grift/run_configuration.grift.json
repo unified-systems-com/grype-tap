@@ -1,0 +1,102 @@
+{
+  "metadata": {
+    "grift_version": "1",
+    "spine_version": 2,
+    "type_versions": {
+      "CONFIGURES": 1,
+      "batch": 2,
+      "collector": 2,
+      "run_configuration": 1
+    }
+  },
+  "_reserved": {},
+  "batches": [
+    {
+      "batch_entity": {
+        "entity_id": "01a2396c-6cbb-7ccf-8751-8add516d3186",
+        "entity_type": "batch",
+        "name": "grype run configurations",
+        "dimensions": {}
+      },
+      "batch_node": {
+        "source": "plugins.grype.grift.run_configuration",
+        "name": "grype run configurations",
+        "description": "The one not-configurable run configuration of each grype collector (req-tap-cares-runconfig-not-configurable; req-grype-run-configuration in specs/spec-grype-v0.md). The schedules target these. Neither collector reads settings from the grid: what an operator decides lives in <home>/settings.json (req-grype-database-3)."
+      },
+      "nodes": [
+        {
+          "entity": {
+            "entity_id": "01a2396c-6d13-7b47-a630-bcb648cc2a83",
+            "entity_type": "run_configuration",
+            "name": "grype database refresh",
+            "dimensions": {
+              "tap_cares": "run_configuration"
+            }
+          },
+          "node": {
+            "name": "grype database refresh",
+            "description": "The database refresh collector's only configuration. It has nothing to configure on the grid: the database's maximum age and mirror are operator settings in <home>/settings.json, never grid values.",
+            "configurability": "not_configurable",
+            "settings": {},
+            "seeded_by": "plugin:grype"
+          }
+        },
+        {
+          "entity": {
+            "entity_id": "01a2396c-6d67-76fd-b217-113fc8901337",
+            "entity_type": "run_configuration",
+            "name": "grype scan",
+            "dimensions": {
+              "tap_cares": "run_configuration"
+            }
+          },
+          "node": {
+            "name": "grype scan",
+            "description": "The scan collector's only configuration. It has nothing to configure on the grid: what it scans is every live package and library, and its settings are the operator's file.",
+            "configurability": "not_configurable",
+            "settings": {},
+            "seeded_by": "plugin:grype"
+          }
+        }
+      ],
+      "edges": [
+        {
+          "entity": {
+            "entity_id": "01a2396c-6dbe-7c3e-af49-f3badc820ff5",
+            "entity_type": "edge",
+            "dimensions": {}
+          },
+          "edge": {
+            "edge_type": "CONFIGURES",
+            "properties": {},
+            "from_entity_id": "01a2396c-6d13-7b47-a630-bcb648cc2a83",
+            "to_key": {
+              "entity_type": "collector",
+              "key": {
+                "collector_registry": "grype:database_refresh"
+              }
+            }
+          }
+        },
+        {
+          "entity": {
+            "entity_id": "01a2396c-6e16-7572-917f-81bff5065e04",
+            "entity_type": "edge",
+            "dimensions": {}
+          },
+          "edge": {
+            "edge_type": "CONFIGURES",
+            "properties": {},
+            "from_entity_id": "01a2396c-6d67-76fd-b217-113fc8901337",
+            "to_key": {
+              "entity_type": "collector",
+              "key": {
+                "collector_registry": "grype:grype"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
