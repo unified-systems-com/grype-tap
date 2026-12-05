@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1](https://github.com/unified-systems-com/grype-tap/compare/v0.2.0...v0.2.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **grift:** keep the required dimensions key, empty, on seeded run configurations ([531b5cc](https://github.com/unified-systems-com/grype-tap/commit/531b5cc4baf1b87f154e2b575815baea2f294b80))
+* **grift:** seeded run configurations inherit the CARES dimension from core ([1cc73c7](https://github.com/unified-systems-com/grype-tap/commit/1cc73c76e51f91408a636a01bac13e2a4c92952e))
+* **grift:** seeded run configurations inherit the CARES dimension from core ([2d3dc3e](https://github.com/unified-systems-com/grype-tap/commit/2d3dc3e234a8fba11889ce7ab08c795672a41c93))
+
 ## [0.2.0](https://github.com/unified-systems-com/grype-tap/compare/v0.1.3...v0.2.0) (2026-12-03)
 
 
