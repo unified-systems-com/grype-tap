@@ -28,7 +28,8 @@
           "entity": {
             "entity_id": "01a2396c-6d13-7b47-a630-bcb648cc2a83",
             "entity_type": "run_configuration",
-            "name": "grype database refresh"
+            "name": "grype database refresh",
+            "dimensions": {}
           },
           "node": {
             "name": "grype database refresh",
@@ -42,7 +43,8 @@
           "entity": {
             "entity_id": "01a2396c-6d67-76fd-b217-113fc8901337",
             "entity_type": "run_configuration",
-            "name": "grype scan"
+            "name": "grype scan",
+            "dimensions": {}
           },
           "node": {
             "name": "grype scan",
