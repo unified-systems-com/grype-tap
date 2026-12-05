@@ -28,6 +28,6 @@ jobs:
     # Pinned to unified-systems-com/tap v0.6.4 (85577c0c), the manifest floor: both collectors implement
     # run(self, ctx) and report only through the run report, which first ships in 0.6.4. Move it with the
     # floor; Renovate does not track this pin.
-    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@85577c0c3b2414da843ea72e54834b2ba097ef45
+    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@273154773517dd53d7d3f43dafee332b38acb4b5
     with:
       plugin_slug: grype
