@@ -1,8 +1,8 @@
 """GrypeDatabaseRefreshCollector: place the pinned Grype binary and keep its advisory database current (req-grype-database).
 
 Registered as ``grype:database_refresh``. It lands NO GRIFT batch: its only grid footprint is the collection job
-record. It first makes sure the pinned binary is in place (a recreated container starts with an empty home, so the
-refresh is also what restores it), then installs a newer database build or reports that the installed one is
+record. It first makes sure the pinned binary is in place (a new or purged data directory starts empty, so the
+refresh is also what fills it), then installs a newer database build or reports that the installed one is
 current. A refresh that cannot finish ends as a failed job naming why, and the previously installed database keeps
 serving scans (``database.refresh`` stages and swaps).
 """
@@ -28,6 +28,7 @@ from tap_cares.collectors.readiness import (
     check_fail,
     check_pass,
 )
+from tap_plugins import PluginDataDirectoryError
 
 if TYPE_CHECKING:
     from tap_cares.collectors.config import CollectorConfig
@@ -71,14 +72,15 @@ class GrypeDatabaseRefreshCollector(CollectorBase):
         ctx.report.declare_no_scopes()
         ctx.declare_no_surfaces()
         ctx.report.info(_SITE_STARTED, "RUN_STARTED", "Refreshing the pinned Grype binary and its advisory database.")
-        home = resolve_home()
         try:
+            home = resolve_home()
             write_default_settings(home)
             settings = load_settings(home)
         except SettingsError as exc:
             self._fail(ctx, _SITE_SETTINGS, "SETTINGS_INVALID", f"settings.json is not usable; nothing was fetched: {exc}")
-        except OSError as exc:
-            self._fail(ctx, _SITE_HOME, "HOME_UNWRITABLE", f"{home} cannot be written; nothing was fetched: {exc}")
+        except (PluginDataDirectoryError, OSError) as exc:
+            # Core's accessor names the directory and what is wrong with it; an OSError names the file it could not write.
+            self._fail(ctx, _SITE_HOME, "HOME_UNWRITABLE", f"the plugin data directory cannot be used; nothing was fetched: {exc}")
         try:
             binary = install(home, load_pin(), platform=host_platform())
         except (PinError, InstallError, OSError) as exc:
@@ -120,23 +122,27 @@ class GrypeDatabaseRefreshCollector(CollectorBase):
     def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
         # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
-        home = resolve_home()
+        home = None
         try:
-            home.mkdir(parents=True, exist_ok=True)
+            # Core provisions the directory at boot; the accessor creates nothing, so a missing one is reported here.
+            home = resolve_home()
             # A randomly named file created exclusively, never a fixed name: a fixed one would overwrite and delete a
             # file an operator keeps there, or write through a symlink planted at that name.
             handle, probe = tempfile.mkstemp(prefix=".self-test-", dir=home)
             os.close(handle)
             os.unlink(probe)
             checks.append(check_pass("HOME_WRITABLE", f"{home} is writable."))
+        except PluginDataDirectoryError as exc:
+            checks.append(check_fail("HOME_UNWRITABLE", f"the plugin data directory is not available: {exc}", readiness_status=CollectorReadinessStatus.MISCONFIGURED))
         except OSError as exc:
             checks.append(check_fail("HOME_UNWRITABLE", f"{home} is not writable: {exc}", readiness_status=CollectorReadinessStatus.MISCONFIGURED))
         settings = None
-        try:
-            settings = load_settings(home)
-            checks.append(check_pass("SETTINGS_VALID", "settings.json is valid (or absent: defaults apply)."))
-        except SettingsError as exc:
-            checks.append(check_fail("SETTINGS_INVALID", str(exc), readiness_status=CollectorReadinessStatus.MISCONFIGURED))
+        if home is not None:
+            try:
+                settings = load_settings(home)
+                checks.append(check_pass("SETTINGS_VALID", "settings.json is valid (or absent: defaults apply)."))
+            except SettingsError as exc:
+                checks.append(check_fail("SETTINGS_INVALID", str(exc), readiness_status=CollectorReadinessStatus.MISCONFIGURED))
         try:
             pin = load_pin()
             platform = host_platform()

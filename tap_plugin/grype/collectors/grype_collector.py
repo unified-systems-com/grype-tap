@@ -43,6 +43,7 @@ from tap_cares.exceptions import GriftRejectedError
 from tap_cares.models import CollectionJob
 from tap_cares.run_report import Scope
 from tap_cares.runs import RunStatus
+from tap_plugins import PluginDataDirectoryError
 
 if TYPE_CHECKING:
     from tap_cares.collectors.config import CollectorConfig
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
 _SITE_STARTED = "483e"
 _SITE_SKIPPED = "4287"
+_SITE_HOME = "9b1f"
 _SITE_SETTINGS = "4fa6"
 _SITE_BINARY = "5967"
 _SITE_SCANNER = "6d75"
@@ -169,7 +171,10 @@ class GrypeCollector(CollectorBase):
             ctx.report.declare_no_scopes()
             return
         ctx.report.declare_scopes([INVENTORY_SCOPE])
-        home = resolve_home()
+        try:
+            home = resolve_home()
+        except PluginDataDirectoryError as exc:
+            self._fail(ctx, _SITE_HOME, "HOME_UNAVAILABLE", f"the plugin data directory is not available; nothing was scanned and no run was written: {exc}")
         try:
             settings = load_settings(home)
             pin = load_pin()
@@ -328,7 +333,11 @@ class GrypeCollector(CollectorBase):
     def self_test(cls, config: CollectorConfig) -> CollectorSelfTestResult:
         # The configuration is the not-configurable one (settings {}, no secret): nothing in it to check.
         checks = []
-        home = resolve_home()
+        try:
+            home = resolve_home()
+        except PluginDataDirectoryError as exc:
+            checks.append(check_fail("HOME_UNAVAILABLE", f"the plugin data directory is not available: {exc}", readiness_status=CollectorReadinessStatus.MISCONFIGURED))
+            return CollectorSelfTestResult.from_checks(checks, summary="grype scan self-test")
         settings: Settings | None = None
         try:
             settings = load_settings(home)

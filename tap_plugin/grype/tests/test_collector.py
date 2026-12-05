@@ -12,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +34,6 @@ from tap_plugin.grype import database, document, reader
 from tap_plugin.grype.binary_pin import load_pin
 from tap_plugin.grype.collectors import grype_collector as mod
 from tap_plugin.grype.database import RunResult
-from tap_plugin.grype.home import HOME_ENV
 from tap_plugin.grype.tests import recordings
 from tap_plugin.grype.tests.conftest import dimension_view
 from tap_plugin.grype.tests.test_plan import parsed
@@ -96,12 +96,10 @@ class FakeGrype:
 
 
 @pytest.fixture
-def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    path = tmp_path / "grype"
-    (path / "db" / "build-1").mkdir(parents=True)
-    database.repoint(path / "db" / "current", "build-1")
-    monkeypatch.setenv(HOME_ENV, str(path))
-    return path
+def home(data_home: Path) -> Path:
+    (data_home / "db" / "build-1").mkdir(parents=True)
+    database.repoint(data_home / "db" / "current", "build-1")
+    return data_home
 
 
 def use(monkeypatch: pytest.MonkeyPatch, fake: FakeGrype) -> FakeGrype:
@@ -243,6 +241,21 @@ class TestGuards:
         assert job.status == "failed" and codes(job, "error") == ["BINARY_VERSION_MISMATCH"]
         assert "0.0.1" in report_summary(job) and VERSION in report_summary(job)
         assert fake.scans() == [] and runs().count() == 0 and findings().count() == 0
+
+    def test_a_data_directory_core_has_not_provisioned_stops_before_any_scan_and_writes_no_run(self) -> None:
+        shutil.rmtree(self.home)
+        job = collect()
+        assert job.status == "failed" and "HOME_UNAVAILABLE" in json.dumps(job.self_test)  # the readiness phase stops it
+        assert self.fake.scans() == [] and runs().count() == 0 and findings().count() == 0
+        assert not self.home.exists()  # the collector does not create what core provisions
+
+    def test_the_in_run_directory_check_holds_if_it_goes_after_the_readiness_phase(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(mod.GrypeCollector, "self_test", classmethod(lambda cls, config: mod.CollectorSelfTestResult.from_checks([mod.check_pass("X", "ok")], summary="x")))
+        shutil.rmtree(self.home)
+        job = collect()
+        assert job.status == "failed" and codes(job, "error") == ["HOME_UNAVAILABLE"]
+        assert "has not been provisioned" in report_summary(job)
+        assert self.fake.scans() == [] and runs().count() == 0 and findings().count() == 0
 
     def test_a_stale_database_writes_a_db_stale_run_moves_no_finding_and_fails_the_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
         collect()  # a good run first, so there is something a stale run must not touch
