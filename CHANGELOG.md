@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0](https://github.com/unified-systems-com/grype-tap/compare/v0.2.0...v0.3.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **home:** GRYPE_TAP_HOME is no longer read, and the plugin's data directory is declared "state": an instance with no plugin data volume (TAP_PLUGIN_DATA_ROOT unset) refuses to boot while grype is installed. Nothing is carried over from the old home; the first database refresh places the binary and downloads the database again.
+
+### Features
+
+* **home:** keep the binary and database in core's plugin data directory ([0f106ac](https://github.com/unified-systems-com/grype-tap/commit/0f106acf6d9afe7d0d55910e5f9d4a106342a658))
+
+
+### Bug Fixes
+
+* **grift:** keep the required dimensions key, empty, on seeded run configurations ([531b5cc](https://github.com/unified-systems-com/grype-tap/commit/531b5cc4baf1b87f154e2b575815baea2f294b80))
+* **grift:** seeded run configurations inherit the CARES dimension from core ([1cc73c7](https://github.com/unified-systems-com/grype-tap/commit/1cc73c76e51f91408a636a01bac13e2a4c92952e))
+* **grift:** seeded run configurations inherit the CARES dimension from core ([2d3dc3e](https://github.com/unified-systems-com/grype-tap/commit/2d3dc3e234a8fba11889ce7ab08c795672a41c93))
+* **tests:** compare two accessor calls through names, not one expression twice ([1e72e52](https://github.com/unified-systems-com/grype-tap/commit/1e72e52a9710b7ebebef9817e7c2dfb252495423))
+
 ## [0.2.0](https://github.com/unified-systems-com/grype-tap/compare/v0.1.3...v0.2.0) (2026-12-03)
 
 
