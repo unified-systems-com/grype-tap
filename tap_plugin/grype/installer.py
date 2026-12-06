@@ -1,8 +1,12 @@
 """The operator step that places the pinned Grype binary (req-grype-binary).
 
-    python -m tap_plugin.grype.installer --home /var/lib/tap/grype
+    python -m tap_plugin.grype.installer --home /var/lib/tap/plugin-data/grype
 
-Stdlib only (no Django), so it runs in an image build or at provisioning, never during a scan. It
+``--home`` is always given: this module never resolves the directory itself. The running plugin takes it from
+core's accessor (``home.resolve_home``) and the refresh collector calls ``install`` with that, so this command is
+only for an operator who wants the binary in place before the first refresh.
+
+Stdlib only (no Django), so it runs at provisioning, never during a scan. It
 downloads the archive the pin names for this platform, refuses on a sha256 mismatch, refuses an
 archive carrying anything that could write outside its target even when the digest matches, extracts
 only the single member named ``grype``, and atomically repoints ``<home>/bin/grype``. It is idempotent
@@ -145,7 +149,7 @@ def install(home: Path, pin: Pin, *, platform: str, fetch: Fetcher = fetch_url) 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Place the pinned Grype release binary (req-grype-binary).")
-    parser.add_argument("--home", required=True, type=Path, help="operator-controlled directory on a persistent volume")
+    parser.add_argument("--home", required=True, type=Path, help="the directory to place the binary in: this plugin's data directory, `<plugin data root>/grype`")
     args = parser.parse_args(argv)
     try:
         pin = load_pin()

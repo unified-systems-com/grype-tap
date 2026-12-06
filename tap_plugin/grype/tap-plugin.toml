@@ -26,6 +26,25 @@ depends_on = [
 status = "uses-nonvalidated"
 reason = "Grype is a Go binary using Go's standard crypto, not the validated OpenSSL provider. It is placed out of band, so the crypto-BOM scan cannot observe it. The scan runs with network access disabled; only the database refresh opens a connection. A FIPS deployment waives per plugin in the boot profile."
 
+# The plugin's working directory, owned and provisioned by core (tap's spec-tap-plugin-data-directory.md;
+# req-grype-data-directory). The plugin asks tap_plugins.data_dir("grype") for the path and keeps no variable or
+# default of its own.
+#   durability: "state", not "cache". The binary, the database builds and the scratch trees can all be fetched or
+#     rebuilt, but the directory also holds settings.json, which an operator edits (database_mirror,
+#     database_max_age_days) and nothing can re-create; core's rule is that a directory holding both is "state".
+#     The cost: an instance with no plugin data volume refuses to boot with this plugin installed.
+#   max_bytes: 16 GiB. Measured 2026-12-05 with the pinned Grype v0.122.1: one database build is 3,745,996,800
+#     bytes and the binary 95,482,016. The refresh keeps two builds and stages a third beside them, so the peak is
+#     3 x 3.75 GB + 0.1 GB = 11.3 GB, plus one run's scratch tree. A build was about 3.0 GB on 2026-10-16, so the
+#     figure leaves room for the database to reach about 5.6 GB a build. Core records and reports it; nothing enforces it.
+#   executes: the plugin runs bin/grype-<version> from this directory, and that file is the only one it marks
+#     executable. Core proves at boot that programs can run where the directory lives.
+[data_directory]
+purpose = "The pinned Grype binary, its advisory database builds, the operator's settings.json and per-run scratch trees."
+durability = "state"
+max_bytes = 17179869184
+executes = true
+
 # Seeded data this plugin ships: each collector's one not-configurable run configuration, the schedule that fires the
 # database refresh, the scanner node every run belongs to, and the schedule that fires the scan. Each schedule targets
 # its collector's run configuration (tap 0.6.0, req-tap-cares-runconfig-selection); the schedule-grift-targets guard

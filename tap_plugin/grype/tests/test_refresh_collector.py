@@ -16,14 +16,13 @@ import pytest
 from tap_plugin.grype import database
 from tap_plugin.grype.binary_pin import PinError
 from tap_plugin.grype.collectors import refresh as mod
-from tap_plugin.grype.home import HOME_ENV
 from tap_plugin.grype.installer import InstallError
 
 from tap_cares.run_context import CollectionContext
 from tap_cares.tests.fakes import fake_config
 
 PACKAGE = Path(mod.__file__).parent.parent
-BINARY = Path("/home/nonroot/.local/share/tap/grype/bin/grype-v0.120.1")
+BINARY = Path("/var/lib/tap/plugin-data/grype/bin/grype-v0.120.1")
 
 
 def status(built: datetime) -> database.DbStatus:
@@ -52,9 +51,8 @@ def make() -> Harness:
 
 
 @pytest.fixture
-def home(monkeypatch, tmp_path) -> Path:
-    monkeypatch.setenv(HOME_ENV, str(tmp_path / "grype"))
-    return tmp_path / "grype"
+def home(data_home: Path) -> Path:
+    return data_home
 
 
 @pytest.fixture
@@ -92,7 +90,6 @@ class TestRun:
         assert (home / "settings.json").exists()  # the operator's defaults are written once, never over a choice
 
     def test_an_existing_settings_file_is_not_overwritten(self, home, calls) -> None:
-        home.mkdir(parents=True)
         (home / "settings.json").write_text('{"database_max_age_days": 7, "database_mirror": null}')
         make().run()
         assert json.loads((home / "settings.json").read_text())["database_max_age_days"] == 7
@@ -121,7 +118,6 @@ class TestRun:
 
 class TestFailures:
     def test_invalid_settings_fetch_nothing(self, home, calls) -> None:
-        home.mkdir(parents=True)
         (home / "settings.json").write_text('{"nope": 1}')
         instance = make()
         with pytest.raises(mod.GrypeRefreshError):
@@ -129,14 +125,24 @@ class TestFailures:
         assert calls == [] and codes(instance, "error") == ["SETTINGS_INVALID"]
         assert instance.summary.startswith("settings.json is not usable")
 
-    def test_an_unwritable_home_fetches_nothing(self, monkeypatch, tmp_path, calls) -> None:
-        blocker = tmp_path / "file"
-        blocker.write_text("not a directory")
-        monkeypatch.setenv(HOME_ENV, str(blocker / "grype"))
+    def test_an_unwritable_home_fetches_nothing(self, home, monkeypatch, calls) -> None:
+        def read_only(_home):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(mod, "write_default_settings", read_only)
         instance = make()
         with pytest.raises(mod.GrypeRefreshError):
             instance.run()
         assert calls == [] and codes(instance, "error") == ["HOME_UNWRITABLE"]
+
+    def test_a_directory_core_has_not_provisioned_fetches_nothing(self, home, calls) -> None:
+        home.rmdir()  # the volume is there; this plugin's directory is not (req-grype-data-directory-3)
+        instance = make()
+        with pytest.raises(mod.GrypeRefreshError) as exc:
+            instance.run()
+        assert calls == [] and codes(instance, "error") == ["HOME_UNWRITABLE"]
+        assert "has not been provisioned" in str(exc.value)
+        assert not home.exists()  # the collector does not create what core provisions
 
     @pytest.mark.parametrize("error", [InstallError("sha256 differs"), PinError("bad pin"), OSError("disk full")])
     def test_a_binary_that_cannot_be_placed_stops_before_the_database(self, home, monkeypatch, calls, error) -> None:
@@ -178,8 +184,13 @@ class TestSelfTest:
         assert not [c for c in result.checks if c.is_failure], result
         assert {c.code for c in result.checks} >= {"HOME_WRITABLE", "SETTINGS_VALID", "BINARY_PIN_VALID", "BINARY_EGRESS_HOSTS", "DATABASE_EGRESS_HOSTS"}
 
+    def test_a_directory_core_has_not_provisioned_is_named_and_not_created(self, home) -> None:
+        home.rmdir()
+        failed = {c.code: c for c in mod.GrypeDatabaseRefreshCollector.self_test(fake_config()).checks if c.is_failure}
+        assert set(failed) == {"HOME_UNWRITABLE"}  # the settings check is not attempted without a directory
+        assert not home.exists()
+
     def test_the_probe_never_touches_a_file_an_operator_keeps_in_the_home(self, home, tmp_path) -> None:
-        home.mkdir(parents=True)
         (home / ".self-test").write_text("an operator's file")
         victim = tmp_path / "victim"
         victim.write_text("keep me")
@@ -199,13 +210,11 @@ class TestSelfTest:
         assert set(mod.EGRESS_HOSTS) == {"github.com", "release-assets.githubusercontent.com", "grype.anchore.io"}
 
     def test_bad_settings_are_named(self, home) -> None:
-        home.mkdir(parents=True)
         (home / "settings.json").write_text('{"nope": 1}')
         failed = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test(fake_config()).checks if c.is_failure}
         assert "SETTINGS_INVALID" in failed
 
     def test_a_mirror_removes_the_database_egress_but_not_the_binary_egress(self, home) -> None:
-        home.mkdir(parents=True)
         (home / "settings.json").write_text(json.dumps({"database_mirror": "/srv/grype-mirror"}))
         codes_ = {c.code for c in mod.GrypeDatabaseRefreshCollector.self_test(fake_config()).checks}
         assert "DATABASE_MIRROR" in codes_ and "DATABASE_EGRESS_HOSTS" not in codes_

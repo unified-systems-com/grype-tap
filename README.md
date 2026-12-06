@@ -17,6 +17,12 @@ core hands to `run(self, ctx)` (0.6.4's run report) and declare that they have n
 `grift/run_configuration.grift.json`, and the two schedules target those configurations. The operator
 settings stay in `<home>/settings.json`, never on the grid. The plugin has no migrations.
 
+**Where it keeps things.** `<home>` is the plugin's data directory, which core owns (`[data_directory]` in the
+manifest, `req-grype-data-directory`): the pinned binary, the database builds, `settings.json` and per-run
+scratch. It is declared `durability = "state"` because of the settings file, so the instance must have a plugin
+data volume (`TAP_PLUGIN_DATA_ROOT`; TAP's own compose files enable one) or boot refuses, naming this plugin.
+There is no `GRYPE_TAP_HOME` any more.
+
 **Read first.** `specs/spec-grype-v0.md` is the canon; the code is checked against it. Status of each
 requirement is in its table; nothing is built until it is marked.
 

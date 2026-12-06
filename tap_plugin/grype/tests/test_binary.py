@@ -143,6 +143,17 @@ class TestInstaller(TempHome):
         self.assertEqual(os.readlink(link), path.name)
         self.assertEqual(sorted(p.name for p in (self.home / "bin").iterdir()), sorted([path.name, "grype"]))
 
+    def test_only_the_binary_carries_the_executable_bit(self) -> None:
+        # The manifest declares `executes = true`, and the convention that goes with it is that the plugin marks
+        # exactly the files it runs (req-grype-data-directory-2). The link is a symlink and carries no mode of its own.
+        archive = make_archive([file_member("LICENSE", b"mit"), file_member("grype", GOOD_BINARY)])
+        path = installer.install(self.home, pin_for(archive), platform=PLATFORM, fetch=FakeFetch(archive))
+        from tap_plugin.grype.settings import write_default_settings
+
+        write_default_settings(self.home)
+        executable = [p for p in self.home.rglob("*") if p.is_file() and not p.is_symlink() and p.stat().st_mode & 0o111]
+        self.assertEqual(executable, [path])
+
     def test_a_second_run_is_idempotent_and_does_not_download(self) -> None:
         archive = make_archive([file_member("grype", GOOD_BINARY)])
         pin = pin_for(archive)

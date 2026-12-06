@@ -2,7 +2,9 @@
 
 These settings decide what runs and which database is trusted, so they live on the operator's
 filesystem and are never read from the grid: a value on a user-editable node would let anyone who
-can edit that node redirect the collector. Stdlib only.
+can edit that node redirect the collector. An operator's edits here cannot be re-fetched from
+anywhere, which is why the plugin's data directory is declared ``durability = "state"``
+(req-grype-data-directory). Stdlib only.
 """
 
 from __future__ import annotations

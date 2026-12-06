@@ -1,7 +1,7 @@
 """The Grype advisory database: layout, age rule, locking and the atomic refresh (req-grype-database).
 
 Stdlib only; every subprocess call goes through an injected ``Runner`` so the logic is testable without
-Grype. Layout, under the operator's ``<home>``::
+Grype. Layout, under the plugin's data directory ``<home>`` (``home.resolve_home``)::
 
     db/<build id>/        one complete database cache per build (Grype writes ``6/vulnerability.db`` inside)
     db/current            symlink to the build scans use; moved atomically, only after a build validated
@@ -10,8 +10,9 @@ Grype. Layout, under the operator's ``<home>``::
 A scan resolves ``current`` to its real path once and uses that one directory for every document, so a
 refresh that swaps ``current`` cannot give one run two builds. A refresh and a scan never overlap: the
 refresh takes the lock exclusively and non-blocking, so while a scan holds it the refresh does not start.
-Observed (ran, Grype v0.120.1): a database is about 3 GB on disk, so two kept builds plus a staging copy is
-about 9 GB at the peak.
+Observed (ran 2026-12-05, Grype v0.122.1, schema v6.1.10): a database is 3,745,996,800 bytes on disk, so two kept
+builds plus a staging copy is about 11.2 GB at the peak (it was about 3.0 GB a build on 2026-10-16). The manifest's
+``[data_directory] max_bytes`` is sized from this (req-grype-data-directory).
 """
 
 from __future__ import annotations
