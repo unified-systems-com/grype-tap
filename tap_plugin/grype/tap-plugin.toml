@@ -1,6 +1,6 @@
 manifest_version = "0"
 plugin_version = "0.3.0" # x-release-please-version
-requires_tap = ">=0.6.4"  # both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
+requires_tap = ">=0.7.0"  # both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
 slug = "grype"
 name = "TAP Grype"
 description = "A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid."
@@ -59,4 +59,4 @@ scan_schedule = "grift/scan_schedule.grift.json"
 [[boot.records]]
 name = "ci"
 description = "RESERVED NAME (req-boot-bootstrap-ci-record): the stack this plugin's own tests run in - depends_on closure + self, offline, credential-free. The consumer flips self to editable."
-sha256 = "dac2775ff14e48032c1bd6e8d972bb3ee599675a09d469bcb522a0f39c2bab36"
+sha256 = "427706ab73e6f7d588a9054766cc9dfd18cd5f6c67792fc9f20047ed4ab6fe07"
