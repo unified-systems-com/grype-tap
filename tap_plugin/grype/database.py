@@ -6,6 +6,8 @@ Grype. Layout, under the plugin's data directory ``<home>`` (``home.resolve_home
     db/<build id>/        one complete database cache per build (Grype writes ``6/vulnerability.db`` inside)
     db/current            symlink to the build scans use; moved atomically, only after a build validated
     db/.lock              flock file: scans hold it shared, a refresh holds it exclusive
+    .tap-staging/<id>/    core's stage for a refresh in progress (``home.stage``, tap's ``data_dir_stage``); the build is
+                          moved from it to ``db/<build id>/`` with ``os.replace``, and core removes what is left
 
 A scan resolves ``current`` to its real path once and uses that one directory for every document, so a
 refresh that swaps ``current`` cannot give one run two builds. A refresh and a scan never overlap: the
@@ -24,7 +26,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -156,20 +158,41 @@ def run_command(argv: Sequence[str], env: Mapping[str, str]) -> RunResult:
     return RunResult(completed.returncode, completed.stdout, completed.stderr)
 
 
-def grype_env(cache_dir: Path, *, auto_update: bool) -> dict[str, str]:
-    """A scrubbed environment: nothing inherited, the cache directory named, update behaviour explicit."""
-    return {
+#: The keys of core's run environment (``ctx.scratch_env()``, tap's ``req-tap-plugin-datadir-scratch-env``) that
+#: Grype is given: its home, its temporary directory and the XDG homes, each a directory inside the run's scratch.
+RUN_ENV_KEYS = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+
+
+def grype_env(cache_dir: Path, *, auto_update: bool, run_env: Mapping[str, str] | None) -> dict[str, str]:
+    """A scrubbed environment: nothing inherited, the cache directory named, update behaviour explicit.
+
+    ``run_env`` is the run's ``ctx.scratch_env()``: Grype's ``HOME``, ``TMPDIR`` and XDG homes are then inside core's
+    run scratch, so whatever the tool keeps there (a download's temporary file, a cache) goes when the run ends and
+    never lands in the database directory or the container's writable layer. Only those five keys are taken from it;
+    a run environment missing one is refused. ``None`` is said only where there is no run (a self-test reading the
+    database's status), and then ``HOME`` is the cache directory, as it was before core had run scratch.
+    """
+    env = {
         "PATH": "/usr/bin:/bin",
-        "HOME": str(cache_dir),
         "GRYPE_DB_CACHE_DIR": str(cache_dir),
         "GRYPE_DB_AUTO_UPDATE": "true" if auto_update else "false",
         "GRYPE_CHECK_FOR_APP_UPDATE": "false",
     }
+    if run_env is None:
+        env["HOME"] = str(cache_dir)
+        return env
+    missing = [key for key in RUN_ENV_KEYS if not run_env.get(key)]
+    if missing:
+        raise DatabaseError(f"the run environment names no {', '.join(missing)}; Grype is not run without them")
+    env.update({key: str(run_env[key]) for key in RUN_ENV_KEYS})
+    return env
 
 
-def read_status(binary: Path, cache_dir: Path, run: Runner = run_command) -> DbStatus | None:
-    """``grype db status -o json`` against a cache directory, with auto-update off."""
-    result = run([str(binary), "db", "status", "-o", "json"], grype_env(cache_dir, auto_update=False))
+def read_status(
+    binary: Path, cache_dir: Path, run: Runner = run_command, *, run_env: Mapping[str, str] | None
+) -> DbStatus | None:
+    """``grype db status -o json`` against a cache directory, with auto-update off (``run_env``: see ``grype_env``)."""
+    result = run([str(binary), "db", "status", "-o", "json"], grype_env(cache_dir, auto_update=False, run_env=run_env))
     status = parse_status(result.stdout)
     if status is not None and result.returncode != 0:
         # A healthy-looking answer from a command that failed is a contradiction, never a pass.
@@ -199,44 +222,53 @@ def _prune(home: Path, keep: int) -> None:
             shutil.rmtree(old)
 
 
+#: What hands ``refresh`` an empty stage for a ``with`` block: ``home.stage`` in production (core's
+#: ``tap_plugins.data_dir_stage``), a test's own directory in the stdlib-only tests.
+Stager = Callable[[], AbstractContextManager[Path]]
+
+
 def refresh(
     home: Path,
     settings: Settings,
     binary: Path,
     *,
+    run_env: Mapping[str, str],
+    stage: Stager,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     run: Runner = run_command,
 ) -> RefreshResult:
     """Install a newer database build, or report that the installed one is current.
 
-    Stages into a fresh directory next to the live one, validates it with ``grype db status``, and only then
-    moves it into place and repoints ``current``. Any failure removes the staging copy and leaves the
-    installed database serving scans. With ``settings.database_mirror`` set the build comes from the mirror
-    (``grype db import``) and the network is not used; otherwise from Anchore (``grype db update``).
+    Stages into a fresh directory core hands out inside the plugin's data directory (``stage``, tap's
+    ``req-tap-plugin-datadir-staging``), validates it with ``grype db status``, and only then moves it into place with
+    ``os.replace`` inside the stage's block and repoints ``current``. Whatever is left in the stage is removed when the
+    block exits, normally or by an exception, and a stage whose process was killed is removed by core's sweep, so a
+    failed or killed refresh leaves no staging copy behind. The installed database keeps serving scans throughout.
+    Grype's own ``HOME``, ``TMPDIR`` and XDG homes are the run's (``run_env``, from ``ctx.scratch_env()``). Nothing
+    in the block forks without exec: Grype is started by ``subprocess``, which execs (core's rule for a held stage).
+    With ``settings.database_mirror`` set the build comes from the mirror (``grype db import``) and the network is not
+    used; otherwise from Anchore (``grype db update``).
     """
     with lock(home, exclusive=True):
         db_dir = home / "db"
         installed: DbStatus | None = None
         if (db_dir / "current").is_symlink():
-            installed = read_status(binary, resolve_current(home), run)
-        stage = db_dir / f".staging-{os.getpid()}"
-        shutil.rmtree(stage, ignore_errors=True)
-        stage.mkdir(parents=True, mode=0o700)
-        try:
+            installed = read_status(binary, resolve_current(home), run, run_env=run_env)
+        with stage() as staging:
             if settings.database_mirror:
                 try:
                     archive = select_archive(Path(settings.database_mirror), now=now())
                 except MirrorError as exc:
                     raise DatabaseError(f"mirror: {exc}") from exc
                 argv = [str(binary), "db", "import", str(archive.path)]
-                env = grype_env(stage, auto_update=False)
+                env = grype_env(staging, auto_update=False, run_env=run_env)
             else:
                 argv = [str(binary), "db", "update"]
-                env = grype_env(stage, auto_update=True)
+                env = grype_env(staging, auto_update=True, run_env=run_env)
             result = run(argv, env)
             if result.returncode != 0:
                 raise DatabaseError(f"`{' '.join(argv[1:3])}` exited {result.returncode}: {result.stderr.strip()[:300]}")
-            staged = read_status(binary, stage, run)
+            staged = read_status(binary, staging, run, run_env=run_env)
             if staged is None:
                 raise DatabaseError("the refreshed database does not validate")
             if staged.built > now() + FUTURE_TOLERANCE:
@@ -251,15 +283,14 @@ def refresh(
             target = db_dir / staged.build_id
             if target.exists():
                 shutil.rmtree(target)
-            os.replace(stage, target)
+            # Published inside the stage's block, on the one filesystem the stage shares with db/ (home.stage checks it).
+            os.replace(staging, target)
             repoint(db_dir / "current", target.name)
-            # The new build is serving as of the line above. A failure to tidy older builds must not be
-            # reported as a failed refresh: the database did change, and the caller must be told so.
-            try:
-                _prune(home, KEEP_BUILDS)
-            except OSError as exc:
-                return RefreshResult(outcome="installed", status=staged, warnings=(f"could not prune old builds: {exc}",))
-            return RefreshResult(outcome="installed", status=staged)
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
+        # The new build is serving as of the repoint above. A failure to tidy older builds must not be
+        # reported as a failed refresh: the database did change, and the caller must be told so.
+        try:
+            _prune(home, KEEP_BUILDS)
+        except OSError as exc:
+            return RefreshResult(outcome="installed", status=staged, warnings=(f"could not prune old builds: {exc}",))
+        return RefreshResult(outcome="installed", status=staged)
 

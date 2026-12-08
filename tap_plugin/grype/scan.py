@@ -13,11 +13,11 @@ from __future__ import annotations
 import os
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
-from tap_plugin.grype.database import Runner, grype_env, run_command
+from tap_plugin.grype.database import DatabaseError, Runner, grype_env, run_command
 from tap_plugin.grype.output import MAX_DOCUMENT_BYTES, Document, GrypeOutputError, parse_document
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
@@ -45,18 +45,20 @@ def _remove_tree(path: Path) -> None:
 
 
 @contextmanager
-def scratch_dir(home: Path, run_id: str) -> Iterator[Path]:
-    """``<home>/scratch/<run_id>/``: per run, mode 0700, never fixed or cwd-relative, removed on exit.
+def attempt_dir(run_scratch: Path, attempt_id: str) -> Iterator[Path]:
+    """``<run scratch>/<attempt_id>/``: one scan attempt's files, mode 0700, removed when the attempt ends.
 
-    The run id is checked against a plain pattern, so it cannot name another directory. Two concurrent runs
-    have different ids and so never share a path; the directory is removed whether the run ended or failed, and
-    a removal that fails is reported (as a ``ScanError``, or as a note on the error already in flight); a directory already removed is not a failure.
+    ``run_scratch`` is the run's own ``ctx.scratch_dir()``: core creates it for this run alone, outside the plugin's
+    data directory, and removes it when the run ends however it ends, a killed worker included (tap's
+    ``req-tap-plugin-datadir-scratch``). A run may scan up to ``MAX_ATTEMPTS`` times, so each attempt gets a
+    directory of its own inside it and removes it as soon as the attempt is done: at most one attempt's SBOMs and
+    outputs are on disk at once. The attempt id is checked against a plain pattern, so it cannot name another
+    directory, and an existing directory is a collision, never silently reused. A removal that fails is reported
+    (as a ``ScanError``, or as a note on the error already in flight); a directory already removed is not a failure.
     """
-    if not _RUN_ID.match(run_id):
-        raise ScanError(f"run id {run_id!r} is not a plain identifier")
-    root = home / "scratch"
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / run_id
+    if not _RUN_ID.match(attempt_id):
+        raise ScanError(f"attempt id {attempt_id!r} is not a plain identifier")
+    path = run_scratch / attempt_id
     path.mkdir(mode=0o700)  # an existing directory is a collision, never silently reused
     try:
         yield path
@@ -83,14 +85,21 @@ def scan_document(
     expected_version: str,
     index: int = 0,
     run: Runner = run_command,
+    run_env: Mapping[str, str],
 ) -> Document:
     """Scan one SBOM and return the parsed document, or raise ``ScanError``.
 
     ``db_dir`` is the one database directory this whole run uses (``database.resolve_current``, resolved once).
+    ``scratch`` is the attempt's directory (``attempt_dir``) inside the run's scratch, and ``run_env`` the run's
+    ``ctx.scratch_env()``, so Grype's home and temporary files are the run's too (``database.grype_env``).
     File names inside ``scratch`` are fixed (``doc-<n>.cdx.json``, ``out-<n>.json``) and never derived from data.
     """
     if len(sbom) > MAX_SBOM_BYTES:
         raise ScanError("the SBOM is implausibly large; refusing to write it")
+    try:
+        env = grype_env(db_dir, auto_update=False, run_env=run_env)
+    except DatabaseError as exc:
+        raise ScanError(str(exc)) from exc
     sbom_path = scratch / f"doc-{int(index)}.cdx.json"
     out_path = scratch / f"out-{int(index)}.json"
     fd = os.open(sbom_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -98,7 +107,7 @@ def scan_document(
         handle.write(sbom)
     argv = [str(binary), f"sbom:{sbom_path}", "-o", f"json={out_path}"]
     try:
-        result = run(argv, grype_env(db_dir, auto_update=False))
+        result = run(argv, env)
     except OSError as exc:
         raise ScanError(f"could not run grype: {exc}") from exc
     if result.returncode != 0:

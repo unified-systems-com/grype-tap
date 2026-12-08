@@ -20,6 +20,8 @@ import hashlib
 import io
 import os
 import platform as platform_module
+import re
+import stat
 import sys
 import tarfile
 import urllib.request
@@ -147,6 +149,37 @@ def install(home: Path, pin: Pin, *, platform: str, fetch: Fetcher = fetch_url) 
     return versioned
 
 
+#: The only names ``install`` gives a binary: ``grype-`` and the pin's version (``binary_pin`` allows ``v1.2.3`` only).
+_VERSIONED_BINARY = re.compile(r"^grype-v\d+\.\d+\.\d+$")
+
+
+def prune_superseded(home: Path, current: Path) -> list[str]:
+    """Remove every ``bin/grype-<version>`` but ``current`` once the pin has moved (grype-tap#49); the names removed.
+
+    Only a regular file named exactly as ``install`` names a binary is removed, so ``bin/grype`` (the link), an
+    in-flight ``.grype-*.tmp`` and anything an operator keeps there are left alone. The file ``bin/grype`` points at
+    is never removed, even if it is not ``current``. A scan already running an older binary keeps running: the file
+    is unlinked, not overwritten. A missing ``bin/`` is nothing to prune. A removal that fails raises ``OSError``
+    after the binary is in place; the caller reports it without undoing the install.
+    """
+    bin_dir = home / "bin"
+    if not bin_dir.is_dir():
+        return []
+    keep = {current.name}
+    link = bin_dir / "grype"
+    if link.is_symlink():
+        keep.add(os.readlink(link))
+    removed: list[str] = []
+    for entry in sorted(bin_dir.iterdir()):
+        if entry.name in keep or not _VERSIONED_BINARY.match(entry.name):
+            continue
+        if not stat.S_ISREG(os.lstat(entry).st_mode):
+            continue
+        entry.unlink()
+        removed.append(entry.name)
+    return removed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Place the pinned Grype release binary (req-grype-binary).")
     parser.add_argument("--home", required=True, type=Path, help="the directory to place the binary in: this plugin's data directory, `<plugin data root>/grype`")
@@ -159,6 +192,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"grype installer: {exc}", file=sys.stderr)
         return 1
     print(f"installed {path}" + ("; wrote default settings.json" if wrote else ""))
+    try:
+        pruned = prune_superseded(args.home, path)
+    except OSError as exc:
+        print(f"grype installer: {path} is in place, but a superseded binary could not be removed: {exc}", file=sys.stderr)
+        return 1
+    if pruned:
+        print(f"removed superseded {', '.join(pruned)}")
     return 0
 
 

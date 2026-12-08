@@ -15,7 +15,7 @@ from unittest import mock
 from pathlib import Path
 
 from tap_plugin.grype import output, scan, targets
-from tap_plugin.grype.database import RunResult, grype_env
+from tap_plugin.grype.database import RUN_ENV_KEYS, RunResult, grype_env
 from tap_plugin.grype.tests import recordings
 
 BINARY = Path("/opt/grype/bin/grype")
@@ -195,32 +195,35 @@ class TestScratch(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.home = Path(self._tmp.name)
+        # The run's own scratch, as core's ctx.scratch_dir() hands it out: one attempt directory per scan attempt inside it.
+        self.run_scratch = Path(self._tmp.name) / "run"
+        self.run_scratch.mkdir(mode=0o700)
 
-    def test_the_directory_is_per_run_private_and_removed_even_on_failure(self) -> None:
-        with scan.scratch_dir(self.home, "run-0000000a") as one, scan.scratch_dir(self.home, "run-0000000b") as two:
+    def test_each_attempt_is_private_inside_the_run_scratch_and_removed_even_on_failure(self) -> None:
+        with scan.attempt_dir(self.run_scratch, "run-0000000a") as one, scan.attempt_dir(self.run_scratch, "run-0000000b") as two:
             self.assertNotEqual(one, two)
+            self.assertEqual((one.parent, two.parent), (self.run_scratch, self.run_scratch))
             self.assertEqual(stat.S_IMODE(one.stat().st_mode), 0o700)
             (one / "x").write_text("x")
-        self.assertEqual(list((self.home / "scratch").iterdir()), [])
-        with self.assertRaises(RuntimeError), scan.scratch_dir(self.home, "run-0000000c") as three:
+        self.assertEqual(list(self.run_scratch.iterdir()), [])
+        with self.assertRaises(RuntimeError), scan.attempt_dir(self.run_scratch, "run-0000000c") as three:
             (three / "left-behind").write_text("x")
             raise RuntimeError("the run failed")
-        self.assertEqual(list((self.home / "scratch").iterdir()), [])
+        self.assertEqual(list(self.run_scratch.iterdir()), [])
 
     def test_a_directory_the_caller_already_removed_is_not_a_cleanup_failure(self) -> None:
-        with scan.scratch_dir(self.home, "run-00000010") as path:
+        with scan.attempt_dir(self.run_scratch, "run-00000010") as path:
             shutil.rmtree(path)
-        with self.assertRaises(RuntimeError) as caught, scan.scratch_dir(self.home, "run-00000011") as path:
+        with self.assertRaises(RuntimeError) as caught, scan.attempt_dir(self.run_scratch, "run-00000011") as path:
             shutil.rmtree(path)
             raise RuntimeError("the run failed")
         self.assertEqual(getattr(caught.exception, "__notes__", []), [])
 
     def test_a_missing_file_error_while_the_directory_remains_is_still_reported(self) -> None:
         with mock.patch.object(scan.shutil, "rmtree", side_effect=FileNotFoundError("a child vanished mid-walk")):
-            with self.assertRaises(scan.ScanError), scan.scratch_dir(self.home, "run-00000012"):
+            with self.assertRaises(scan.ScanError), scan.attempt_dir(self.run_scratch, "run-00000012"):
                 pass
-            with self.assertRaises(RuntimeError) as caught, scan.scratch_dir(self.home, "run-00000013"):
+            with self.assertRaises(RuntimeError) as caught, scan.attempt_dir(self.run_scratch, "run-00000013"):
                 raise RuntimeError("the run failed")
         self.assertTrue(any("was not removed" in note for note in caught.exception.__notes__))
 
@@ -229,7 +232,7 @@ class TestScratch(unittest.TestCase):
             mock.patch.object(scan.shutil, "rmtree", side_effect=FileNotFoundError("a child vanished mid-walk")),
             mock.patch.object(scan.os, "lstat", side_effect=PermissionError("cannot stat")),
             self.assertRaises(scan.ScanError),
-            scan.scratch_dir(self.home, "run-00000014"),
+            scan.attempt_dir(self.run_scratch, "run-00000014"),
         ):
             pass
 
@@ -241,9 +244,9 @@ class TestScratch(unittest.TestCase):
 
         scan.shutil.rmtree = failing
         try:
-            with self.assertRaises(scan.ScanError), scan.scratch_dir(self.home, "run-0000000e"):
+            with self.assertRaises(scan.ScanError), scan.attempt_dir(self.run_scratch, "run-0000000e"):
                 pass
-            with self.assertRaises(RuntimeError) as caught, scan.scratch_dir(self.home, "run-0000000f"):
+            with self.assertRaises(RuntimeError) as caught, scan.attempt_dir(self.run_scratch, "run-0000000f"):
                 raise RuntimeError("the run failed")
         finally:
             scan.shutil.rmtree = original
@@ -252,9 +255,9 @@ class TestScratch(unittest.TestCase):
 
     def test_a_run_id_cannot_name_another_directory_and_a_collision_is_refused(self) -> None:
         for bad in ("../escape", "a/b", "", "short", "run id with spaces", "..", "x" * 80):
-            with self.subTest(bad), self.assertRaises(scan.ScanError), scan.scratch_dir(self.home, bad):
+            with self.subTest(bad), self.assertRaises(scan.ScanError), scan.attempt_dir(self.run_scratch, bad):
                 pass
-        with scan.scratch_dir(self.home, "run-0000000d"), self.assertRaises(FileExistsError), scan.scratch_dir(self.home, "run-0000000d"):
+        with scan.attempt_dir(self.run_scratch, "run-0000000d"), self.assertRaises(FileExistsError), scan.attempt_dir(self.run_scratch, "run-0000000d"):
             pass
 
 
@@ -262,10 +265,14 @@ class TestScanDocument(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.scratch = Path(self._tmp.name)
+        self.scratch = Path(self._tmp.name) / "attempt"
+        self.scratch.mkdir()
+        # The shape of core's ctx.scratch_env(): each directory inside the run's scratch.
+        self.run_env = {key: str(Path(self._tmp.name) / key.lower()) for key in RUN_ENV_KEYS}
         self.good = recordings.text(recordings.LOG4J)
 
     def scan(self, fake: FakeGrype, **kwargs):
+        kwargs.setdefault("run_env", self.run_env)
         return scan.scan_document(BINARY, DB_DIR, b'{"bomFormat":"CycloneDX"}', self.scratch, expected_version=VERSION, run=fake, **kwargs)
 
     def test_a_good_run_returns_the_parsed_document(self) -> None:
@@ -282,12 +289,27 @@ class TestScanDocument(unittest.TestCase):
         self.assertEqual(argv[0], str(BINARY))
         self.assertEqual(argv[1:3], [f"sbom:{self.scratch / 'doc-3.cdx.json'}", "-o"])
         self.assertEqual(argv[3], f"json={self.scratch / 'out-3.json'}")
-        self.assertEqual(env, grype_env(DB_DIR, auto_update=False))
+        self.assertEqual(env, grype_env(DB_DIR, auto_update=False, run_env=self.run_env))
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertEqual(env["GRYPE_DB_AUTO_UPDATE"], "false")
         self.assertEqual(env["GRYPE_CHECK_FOR_APP_UPDATE"], "false")
         self.assertEqual(env["GRYPE_DB_CACHE_DIR"], str(DB_DIR))
+        # Grype's home and temporary directories are the run's scratch, never the database directory.
+        self.assertEqual({key: env[key] for key in RUN_ENV_KEYS}, self.run_env)
+        self.assertNotEqual(env["HOME"], str(DB_DIR))
+        self.assertEqual(set(env), {"PATH", "GRYPE_DB_CACHE_DIR", "GRYPE_DB_AUTO_UPDATE", "GRYPE_CHECK_FOR_APP_UPDATE", *RUN_ENV_KEYS})
         self.assertEqual(stat.S_IMODE((self.scratch / "doc-3.cdx.json").stat().st_mode), 0o600)
+
+    def test_a_run_environment_without_its_home_is_refused(self) -> None:
+        fake = FakeGrype(self.good)
+        for missing in RUN_ENV_KEYS:
+            with self.subTest(missing), self.assertRaises(scan.ScanError):
+                self.scan(fake, run_env={key: value for key, value in self.run_env.items() if key != missing})
+        self.assertEqual(fake.calls, [], "Grype is never started without the run's environment")
+        # Only the five keys are taken: anything else in the run environment cannot override the scrubbed ones.
+        self.scan(fake, index=9, run_env=self.run_env | {"PATH": "/tmp/evil", "GRYPE_DB_AUTO_UPDATE": "true"})
+        (_, env), = fake.calls
+        self.assertEqual((env["PATH"], env["GRYPE_DB_AUTO_UPDATE"]), ("/usr/bin:/bin", "false"))
 
     def test_each_failure_is_one_scan_error(self) -> None:
         big = scan.MAX_SBOM_BYTES + 1
@@ -302,7 +324,7 @@ class TestScanDocument(unittest.TestCase):
             with self.subTest(label), self.assertRaises(scan.ScanError):
                 self.scan(fake, index=number)  # a fixed index per case: string hashes are randomised per process
         with self.assertRaises(scan.ScanError):
-            scan.scan_document(BINARY, DB_DIR, b"x" * big, self.scratch, expected_version=VERSION, run=FakeGrype(self.good))
+            scan.scan_document(BINARY, DB_DIR, b"x" * big, self.scratch, expected_version=VERSION, run=FakeGrype(self.good), run_env=self.run_env)
 
     def test_oversized_output_is_refused_before_it_is_read(self) -> None:
         original = scan.MAX_DOCUMENT_BYTES
