@@ -1,5 +1,5 @@
 manifest_version = "0"
-plugin_version = "0.3.0" # x-release-please-version
+plugin_version = "0.3.1" # x-release-please-version
 requires_tap = ">=0.7.1"  # the fleet floor (tap#1760): both collectors take their per-run scratch from ctx.scratch_dir()/ctx.scratch_env() and the refresh stages through tap_plugins.data_dir_stage, which first ship in 0.7.1 (tap#1728, tap#1857, tap#1861); the boot record carries the identity block (tap#1759). Both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
 slug = "grype"
 name = "TAP Grype"
