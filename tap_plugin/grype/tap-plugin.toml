@@ -62,4 +62,4 @@ scan_schedule = "grift/scan_schedule.grift.json"
 [[boot.records]]
 name = "ci"
 description = "RESERVED NAME (req-boot-bootstrap-ci-record): the stack this plugin's own tests run in - depends_on closure + self, offline, credential-free. The consumer flips self to editable."
-sha256 = "47914fde0ba8c94be7ffc0b010247075fc9faa009d165753c7c8d720a8276664"
+sha256 = "94383ff43edfd0a76a462686720791e907daddb7a0e43481fc907bbd5f3f22f6"
