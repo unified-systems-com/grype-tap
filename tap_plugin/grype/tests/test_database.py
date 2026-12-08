@@ -3,19 +3,26 @@
 Plain ``unittest`` and stdlib only; no Grype, no network. A ``FakeGrype`` plays the binary's three
 commands (``db update``, ``db import``, ``db status -o json``) over a real directory, so the swap, prune
 and rollback logic runs against real files. The two JSON status fixtures are copied from a real Grype
-v0.120.1 run (2026-10-15).
+v0.120.1 run (2026-10-15). The unittest classes hand ``refresh`` a stage of their own shaped like core's;
+``TestCoreStaging`` (pytest, core's settings) runs it through core's real ``data_dir_stage``.
 """
 
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import unittest
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from tap_plugin.grype import database, mirror
-from tap_plugin.grype.database import Busy, DatabaseError, RunResult
+from tap_plugin.grype.database import RUN_ENV_KEYS, Busy, DatabaseError, RunResult
 from tap_plugin.grype.settings import Settings
 
 OBSERVED_VALID = """{
@@ -47,10 +54,12 @@ class FakeGrype:
         self.fail = fail
         self.status_text = status_text
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
 
     def __call__(self, argv, env) -> RunResult:
         argv = list(argv)
         self.calls.append(argv)
+        self.envs.append(dict(env))
         cache = Path(env["GRYPE_DB_CACHE_DIR"])
         verb = argv[2]
         if verb in ("update", "import"):
@@ -76,11 +85,31 @@ class TempHome(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.home = self.root / "home"
+        # The shape of core's ctx.scratch_env(): each directory inside the run's scratch, outside the home.
+        self.run_env = {key: str(self.root / "run-scratch" / key.lower()) for key in RUN_ENV_KEYS}
+        self.stages: list[Path] = []
+
+    @contextmanager
+    def stage(self) -> Iterator[Path]:
+        """A stage shaped like core's ``data_dir_stage``: a fresh ``<home>/.tap-staging/<id>/``, removed on exit."""
+        path = self.home / ".tap-staging" / uuid.uuid4().hex
+        path.mkdir(parents=True, mode=0o700)
+        self.stages.append(path)
+        try:
+            yield path
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
 
     def refresh(self, build: datetime, settings: Settings | None = None, **kwargs):
         fake = FakeGrype(build, **kwargs)
-        result = database.refresh(self.home, settings or Settings(), BINARY, now=lambda: NOW, run=fake)
+        result = database.refresh(
+            self.home, settings or Settings(), BINARY, run_env=self.run_env, stage=self.stage, now=lambda: NOW, run=fake
+        )
         return result, fake
+
+    def staging_left(self) -> list[str]:
+        staging = self.home / ".tap-staging"
+        return sorted(p.name for p in staging.iterdir()) if staging.is_dir() else []
 
     def builds(self) -> list[str]:
         return sorted(
@@ -131,13 +160,13 @@ class TestStatus(unittest.TestCase):
             return RunResult(2, OBSERVED_VALID, "boom")
 
         with self.assertRaises(DatabaseError):
-            database.read_status(BINARY, Path("/nonexistent"), contradictory)
+            database.read_status(BINARY, Path("/nonexistent"), contradictory, run_env=None)
 
     def test_a_failed_status_command_on_an_empty_cache_is_no_database(self) -> None:
         def empty(argv, env):
             return RunResult(1, OBSERVED_EMPTY, "ERROR database does not exist")
 
-        self.assertIsNone(database.read_status(BINARY, Path("/nonexistent"), empty))
+        self.assertIsNone(database.read_status(BINARY, Path("/nonexistent"), empty, run_env=None))
 
 
 class TestAgeRule(unittest.TestCase):
@@ -164,7 +193,20 @@ class TestRefresh(TempHome):
         self.assertEqual(self.builds(), ["6.1.10-20261016T060000Z"])
         self.assertTrue((self.home / "db" / "current" / "6" / "vulnerability.db").is_file())
         self.assertEqual(fake.calls[0][2], "update")
-        self.assertEqual([p.name for p in (self.home / "db").iterdir() if p.name.startswith(".staging")], [])
+        self.assertEqual(self.staging_left(), [])
+        self.assertEqual([p.name for p in (self.home / "db").iterdir() if p.name.startswith(".")], [".lock"])
+
+    def test_the_update_runs_in_the_stage_with_the_run_scratch_as_its_home(self) -> None:
+        _, fake = self.refresh(NOW - timedelta(hours=6))
+        update, staged_status = fake.envs[0], fake.envs[1]
+        (stage,) = self.stages
+        self.assertEqual(update["GRYPE_DB_CACHE_DIR"], str(stage))
+        self.assertEqual(staged_status["GRYPE_DB_CACHE_DIR"], str(stage))
+        for env in fake.envs:
+            self.assertEqual({key: env[key] for key in RUN_ENV_KEYS}, self.run_env)
+        # Published by moving the stage itself: the build directory is the stage's former contents.
+        self.assertFalse(stage.exists())
+        self.assertTrue((self.home / "db" / "6.1.10-20261016T060000Z" / "6" / "vulnerability.db").is_file())
 
     def test_a_newer_build_replaces_current_and_the_two_newest_are_kept(self) -> None:
         for hours in (72, 48, 24):
@@ -197,7 +239,8 @@ class TestRefresh(TempHome):
                 self.refresh(NOW - timedelta(hours=6), fail=fail, status_text="not json" if fail == "status" else None)
             self.assertEqual(self.current_build(), before)
             self.assertEqual(self.builds(), [before])
-            self.assertEqual([p.name for p in (self.home / "db").iterdir() if p.name.startswith(".staging")], [])
+            self.assertEqual(self.staging_left(), [])
+            self.assertFalse(self.stages[-1].exists())
 
     def test_a_prune_failure_does_not_turn_a_completed_swap_into_a_failed_refresh(self) -> None:
         self.refresh(NOW - timedelta(hours=72))
@@ -224,7 +267,7 @@ class TestRefresh(TempHome):
                 return super().__call__(argv, env)
 
         with self.assertRaises(DatabaseError):
-            database.refresh(self.home, Settings(), BINARY, now=lambda: NOW, run=NoDb(NOW))
+            database.refresh(self.home, Settings(), BINARY, run_env=self.run_env, stage=self.stage, now=lambda: NOW, run=NoDb(NOW))
         self.assertFalse((self.home / "db" / "current").exists())
 
 
@@ -338,6 +381,92 @@ class TestMirror(TempHome):
         directory = self.make_mirror("db.tar.zst", b"archive", NOW - timedelta(days=2))
         with self.assertRaises(DatabaseError):
             self.refresh(NOW - timedelta(days=2), Settings(database_mirror=str(directory)))
+
+
+class TestCoreStaging:
+    """The refresh through core's real stage (``home.stage``, tap's ``data_dir_stage``) in the plugin's data directory.
+
+    pytest with core's settings (the ``data_home`` fixture), not ``unittest``: the stage is core's, so this is where it is
+    shown that the refresh stages only there and that nothing is left there after a success or a failure.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _home(self, data_home: Path, tmp_path: Path) -> None:
+        self.home = data_home
+        self.run_env = {key: str(tmp_path / "run-scratch" / key.lower()) for key in RUN_ENV_KEYS}
+
+    def refresh(self, build: datetime, runner=None, **kwargs):
+        from tap_plugin.grype.home import stage
+
+        fake = runner or FakeGrype(build, **kwargs)
+        result = database.refresh(
+            self.home, Settings(), BINARY, run_env=self.run_env, stage=lambda: stage(self.home), now=lambda: NOW, run=fake
+        )
+        return result, fake
+
+    def staging(self) -> list[str]:
+        """Everything in core's staging directory: a stage, or the lock file core keeps beside one."""
+        root = self.home / ".tap-staging"
+        return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+
+    def current(self) -> str:
+        return os.readlink(self.home / "db" / "current")
+
+    def test_a_refresh_stages_in_cores_staging_and_leaves_nothing_there_on_success(self) -> None:
+        result, fake = self.refresh(NOW - timedelta(hours=6))
+        assert result.outcome == "installed"
+        stage = Path(fake.envs[0]["GRYPE_DB_CACHE_DIR"])
+        assert stage.parent == self.home / ".tap-staging"  # core's stage, inside the plugin's data directory
+        assert not stage.exists() and self.staging() == []  # moved out by os.replace; its lock removed by core
+        assert self.current() == "6.1.10-20261016T060000Z"
+        assert (self.home / "db" / "current" / "6" / "vulnerability.db").is_file()
+        assert not [p for p in (self.home / "db").iterdir() if p.name.startswith(".staging")]  # the old place is unused
+
+    def test_a_refresh_that_finds_the_same_build_leaves_no_stage(self) -> None:
+        self.refresh(NOW - timedelta(hours=6))
+        result, _ = self.refresh(NOW - timedelta(hours=6))
+        assert result.outcome == "current" and self.staging() == []
+
+    @pytest.mark.parametrize("failure", ["update fails", "does not validate", "rollback", "runner raises"])
+    def test_a_failed_refresh_leaves_no_stage_and_the_installed_database_serving(self, failure: str) -> None:
+        self.refresh(NOW - timedelta(hours=48))
+        before = self.current()
+
+        class NoDb(FakeGrype):
+            def __call__(self, argv, env):
+                if list(argv)[2] == "update":
+                    self.calls.append(list(argv))
+                    self.envs.append(dict(env))
+                    (Path(env["GRYPE_DB_CACHE_DIR"]) / "partial.download").write_bytes(b"x" * 1024)
+                    return RunResult(0, "", "")  # succeeds but leaves only a partial file, no database
+                return super().__call__(argv, env)
+
+        class Raises(FakeGrype):
+            def __call__(self, argv, env):
+                if list(argv)[2] == "update":
+                    (Path(env["GRYPE_DB_CACHE_DIR"]) / "partial.download").write_bytes(b"x")
+                    raise OSError("killed mid-download")
+                return super().__call__(argv, env)
+
+        runners = {
+            "update fails": FakeGrype(NOW - timedelta(hours=6), fail="update"),
+            "does not validate": NoDb(NOW),
+            "rollback": FakeGrype(NOW - timedelta(hours=72)),
+            "runner raises": Raises(NOW),
+        }
+        with pytest.raises((DatabaseError, OSError)):
+            self.refresh(NOW, runner=runners[failure])
+        assert self.staging() == [], f"core's stage was left behind after: {failure}"
+        assert self.current() == before
+
+    def test_a_stage_core_makes_outside_the_home_is_refused_before_anything_is_written(self, tmp_path: Path) -> None:
+        from tap_plugin.grype.home import StagingError, stage
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        with pytest.raises(StagingError), stage(elsewhere):
+            pytest.fail("the block must not run")
+        assert self.staging() == []
 
 
 if __name__ == "__main__":

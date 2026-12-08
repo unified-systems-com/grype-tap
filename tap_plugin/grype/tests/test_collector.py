@@ -72,6 +72,7 @@ class FakeGrype:
         self.version = version
         self.scan_exit = scan_exit
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
 
     def scans(self) -> list[list[str]]:
         return [call for call in self.calls if call[1].startswith("sbom:")]
@@ -79,6 +80,7 @@ class FakeGrype:
     def __call__(self, argv: Any, env: Any) -> RunResult:
         argv = list(argv)
         self.calls.append(argv)
+        self.envs.append(dict(env))
         if argv[1:] == ["--version"]:
             return RunResult(0, f"grype {self.version}\n", "")
         if argv[1:3] == ["db", "status"]:
@@ -184,7 +186,39 @@ class TestAFullRun:
         collect()
         (scan,) = self.fake.scans()
         assert scan[0] == str(self.home / "bin" / "grype") and scan[2] == "-o" and scan[3].startswith("json=")
-        assert not list((self.home / "scratch").iterdir())  # removed on exit
+        assert not (self.home / "scratch").exists()  # the plugin keeps no scratch of its own in its data directory
+        runs_root = self.home.parent / ".tap-runs" / "grype"
+        assert not runs_root.exists() or list(runs_root.iterdir()) == []  # and core removed the run's on its close
+
+    def test_each_run_scans_in_its_own_scratch_which_core_removes(self) -> None:
+        """The SBOMs, Grype's output and Grype's home are inside the run's own ``ctx.scratch_dir()``, gone after the run."""
+        runs_root = (self.home.parent / ".tap-runs" / "grype").resolve()
+        seen: list[Path] = []
+
+        def look() -> None:  # at the first scan, while the run is live
+            (scan,) = self.fake.scans()
+            sbom = Path(scan[1].removeprefix("sbom:"))
+            assert sbom.is_file() and sbom.parent.parent.parent == runs_root
+            seen.append(sbom.parent.parent)
+
+        jobs = []
+        for _ in range(2):
+            self.fake.on_scan = look
+            self.fake.calls.clear()
+            self.fake.envs.clear()
+            jobs.append(collect())
+            run_dir = seen[-1]
+            first_scan = next(i for i, call in enumerate(self.fake.calls) if call[1].startswith("sbom:"))
+            scan_env = self.fake.envs[first_scan]
+            assert run_dir.name == str(jobs[-1].entity_id)  # named by this run, under this plugin
+            assert scan_env["HOME"] == str(run_dir / "home") and scan_env["TMPDIR"] == str(run_dir / "tmp")
+            assert scan_env["GRYPE_DB_CACHE_DIR"] == str((self.home / "db" / "build-1").resolve())
+            in_run_version = [i for i, call in enumerate(self.fake.calls) if call[1:] == ["--version"]][-1]
+            assert self.fake.envs[in_run_version]["HOME"] == str(run_dir / "home")  # the in-run version check too
+            assert not run_dir.exists(), "core removes the run's scratch when the run closes"
+        assert all(job.status == "complete" for job in jobs), [report_summary(job) for job in jobs]
+        assert seen[0] != seen[1]  # two runs never share a scratch directory
+        assert not (self.home / "scratch").exists()
 
     def test_a_second_run_over_the_unchanged_grid_adds_a_run_but_no_finding(self) -> None:
         collect()
@@ -257,6 +291,19 @@ class TestGuards:
         assert "has not been provisioned" in report_summary(job)
         assert self.fake.scans() == [] and runs().count() == 0 and findings().count() == 0
 
+    def test_a_run_core_cannot_give_scratch_scans_nothing_and_writes_no_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tap_plugins.datadir import ScratchUnavailable
+
+        def refused(ctx):
+            raise ScratchUnavailable("the plugin data volume failed its test")
+
+        monkeypatch.setattr(CollectionContext, "scratch_dir", refused)
+        job = collect()
+        assert job.status == "failed" and codes(job, "error") == ["SCRATCH_UNAVAILABLE"]
+        assert "failed its test" in report_summary(job)
+        assert self.fake.scans() == [] and runs().count() == 0 and findings().count() == 0
+        assert not (self.home / "scratch").exists()  # no fallback to a directory of the plugin's own
+
     def test_a_stale_database_writes_a_db_stale_run_moves_no_finding_and_fails_the_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
         collect()  # a good run first, so there is something a stale run must not touch
         opened = {str(f.entity_id): (f.status, Entity.objects.get(pk=f.entity_id).version) for f in findings()}
@@ -307,6 +354,11 @@ class TestGuards:
         old = CollectionJob.objects.create(
             name="old", description="x", status="running", started_at=datetime.now(UTC) - timedelta(hours=9)
         )
+        # A job core still counts as alive: its own owner (as every collection job opens), and still waiting for its
+        # task to start, which core never closes by age (req-tap-cares-runconfig-concurrency-12). From TAP 0.7.1 the run
+        # mop-up abandons an ownerless row like the bare one above at the next run's start, past its 30-minute backstop,
+        # so without this the guard would never see it; the point here is that the plugin adds no age of its own.
+        CollectionJob.objects.filter(pk=old.pk).update(owner_job_id=old.entity_id)
         job = collect()
         assert report_summary(job).startswith("Skipped:") and str(old.entity_id) in report_summary(job) and runs().count() == 0
 

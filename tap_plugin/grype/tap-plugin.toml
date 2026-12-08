@@ -1,6 +1,6 @@
 manifest_version = "0"
 plugin_version = "0.3.0" # x-release-please-version
-requires_tap = ">=0.6.4"  # both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
+requires_tap = ">=0.7.1"  # the fleet floor (tap#1760): both collectors take their per-run scratch from ctx.scratch_dir()/ctx.scratch_env() and the refresh stages through tap_plugins.data_dir_stage, which first ship in 0.7.1 (tap#1728, tap#1857, tap#1861); the boot record carries the identity block (tap#1759). Both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
 slug = "grype"
 name = "TAP Grype"
 description = "A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid."
@@ -12,8 +12,8 @@ description = "A grid-native Grype scan: builds an SBOM from the packages on the
 # req-grype-trigger, not here. The reader imports both packages' models, so the declaration is
 # now observed.
 depends_on = [
-  { slug = "computing_core", note = "reads package, library, host and operating_system rows; calls build_cyclonedx" },
-  { slug = "compliance_core", note = "writes vulnerability, scanner, scan_run and finding nodes and their edges" },
+  { slug = "computing_core", min_version = "0.13.1", note = "reads package, library, host and operating_system rows; calls build_cyclonedx. Floor v0.13.1: its release on the TAP 0.7.1 floor (tap#1760)." },
+  { slug = "compliance_core", min_version = "0.9.3", note = "writes vulnerability, scanner, scan_run and finding nodes and their edges. Floor v0.9.3: its release on the TAP 0.7.1 floor (tap#1760)." },
 ]
 
 # The author's DECLARED crypto posture (req-tap-plugin-manifest-v0-fips; spec-fips.md declare-vs-decide).
@@ -29,16 +29,19 @@ reason = "Grype is a Go binary using Go's standard crypto, not the validated Ope
 # The plugin's working directory, owned and provisioned by core (tap's spec-tap-plugin-data-directory.md;
 # req-grype-data-directory). The plugin asks tap_plugins.data_dir("grype") for the path and keeps no variable or
 # default of its own.
-#   durability: "state", not "cache". The binary, the database builds and the scratch trees can all be fetched or
+#   durability: "state", not "cache". The binary and the database builds can be fetched or
 #     rebuilt, but the directory also holds settings.json, which an operator edits (database_mirror,
 #     database_max_age_days) and nothing can re-create; core's rule is that a directory holding both is "state".
 #     The cost: an instance with no plugin data volume refuses to boot with this plugin installed.
 #   max_bytes: 16 GiB. Measured 2026-12-05 with the pinned Grype v0.122.1: one database build is 3,745,996,800
 #     bytes and the binary 95,482,016. The refresh keeps two builds and stages a third beside them, so the peak is
-#     3 x 3.75 GB + 0.1 GB = 11.3 GB, plus one run's scratch tree. A build was about 3.0 GB on 2026-10-16, so the
+#     3 x 3.75 GB + 0.1 GB = 11.3 GB. The stage is core's .tap-staging/<id>/ inside this directory (data_dir_stage,
+#     tap#1728). Per-run scratch is no longer kept here: it is core's run scratch (ctx.scratch_dir()), outside this
+#     directory and this figure. A build was about 3.0 GB on 2026-10-16, so the
 #     figure leaves room for the database to reach about 5.6 GB a build. Core records and reports it; nothing enforces it.
 #   executes: the plugin runs bin/grype-<version> from this directory, and that file is the only one it marks
-#     executable. Core proves at boot that programs can run where the directory lives.
+#     executable; a superseded bin/grype-<older version> is removed once the pin moves (grype-tap#49). Core proves at
+#     boot that programs can run where the directory lives.
 [data_directory]
 purpose = "The pinned Grype binary, its advisory database builds, the operator's settings.json and per-run scratch trees."
 durability = "state"
@@ -59,4 +62,4 @@ scan_schedule = "grift/scan_schedule.grift.json"
 [[boot.records]]
 name = "ci"
 description = "RESERVED NAME (req-boot-bootstrap-ci-record): the stack this plugin's own tests run in - depends_on closure + self, offline, credential-free. The consumer flips self to editable."
-sha256 = "dac2775ff14e48032c1bd6e8d972bb3ee599675a09d469bcb522a0f39c2bab36"
+sha256 = "47914fde0ba8c94be7ffc0b010247075fc9faa009d165753c7c8d720a8276664"

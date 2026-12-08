@@ -2,9 +2,10 @@
 
 Registered as ``grype:database_refresh``. It lands NO GRIFT batch: its only grid footprint is the collection job
 record. It first makes sure the pinned binary is in place (a new or purged data directory starts empty, so the
-refresh is also what fills it), then installs a newer database build or reports that the installed one is
-current. A refresh that cannot finish ends as a failed job naming why, and the previously installed database keeps
-serving scans (``database.refresh`` stages and swaps).
+refresh is also what fills it) and removes any binary of a superseded pin, then installs a newer database build or
+reports that the installed one is current. A refresh that cannot finish ends as a failed job naming why, and the
+previously installed database keeps serving scans (``database.refresh`` stages in core's ``data_dir_stage`` and swaps).
+Grype runs with the run's own scratch as its home and temporary directory (``ctx.scratch_env()``).
 """
 
 from __future__ import annotations
@@ -16,8 +17,8 @@ from typing import TYPE_CHECKING, ClassVar, NoReturn
 
 from tap_plugin.grype import database
 from tap_plugin.grype.binary_pin import PinError, load_pin
-from tap_plugin.grype.home import resolve_home
-from tap_plugin.grype.installer import InstallError, host_platform, install
+from tap_plugin.grype.home import StagingError, resolve_home, stage
+from tap_plugin.grype.installer import InstallError, host_platform, install, prune_superseded
 from tap_plugin.grype.settings import SettingsError, load_settings, write_default_settings
 
 from tap_cares import NOT_CONFIGURABLE
@@ -37,8 +38,11 @@ if TYPE_CHECKING:
 # record_* call-site tokens (minted via scripts/log-site-id; unique within this file).
 _SITE_STARTED = "1308"
 _SITE_HOME = "a827"
+_SITE_SCRATCH = "5b98"
 _SITE_SETTINGS = "3a4d"
 _SITE_BINARY = "d45e"
+_SITE_BINARY_PRUNE = "b426"
+_SITE_BINARY_PRUNE_DEFERRED = "50c9"
 _SITE_BUSY = "ee3e"
 _SITE_DATABASE = "7879"
 _SITE_WARNING = "db10"
@@ -82,14 +86,31 @@ class GrypeDatabaseRefreshCollector(CollectorBase):
             # Core's accessor names the directory and what is wrong with it; an OSError names the file it could not write.
             self._fail(ctx, _SITE_HOME, "HOME_UNWRITABLE", f"the plugin data directory cannot be used; nothing was fetched: {exc}")
         try:
+            # Grype's home, temporary and XDG directories are the run's own scratch (req-tap-plugin-datadir-scratch-env),
+            # so a download's temporary file or a tool cache goes with the run, never into the database or the image.
+            run_env = ctx.scratch_env()
+        except PluginDataDirectoryError as exc:  # core's ScratchUnavailable is one
+            self._fail(ctx, _SITE_SCRATCH, "SCRATCH_UNAVAILABLE", f"core could not hand this run its scratch directory; nothing was fetched: {exc}")
+        try:
             binary = install(home, load_pin(), platform=host_platform())
         except (PinError, InstallError, OSError) as exc:
             self._fail(ctx, _SITE_BINARY, "BINARY_INSTALL_FAILED", f"the pinned Grype binary could not be placed: {exc}")
+        # Once the pinned binary is in place, a binary of any other version is removed (grype-tap#49): only the file that
+        # is run keeps an executable bit. It is removed under the exclusive database lock, so never while a scan attempt
+        # holds the shared one (a scan runs the versioned file it resolved at its start). A scan holding the lock defers
+        # the removal to a later refresh, and a failure is a warning: the pinned binary is placed and the refresh goes on.
         try:
-            result = database.refresh(home, settings, binary)
+            with database.lock(home, exclusive=True):
+                prune_superseded(home, binary)
+        except database.Busy:
+            ctx.report.warn(_SITE_BINARY_PRUNE_DEFERRED, "BINARY_PRUNE_DEFERRED", "a scan holds the database, so a superseded binary is removed by a later refresh")
+        except OSError as exc:
+            ctx.report.warn(_SITE_BINARY_PRUNE, "BINARY_PRUNE_FAILED", f"{binary.name} is in place, but a superseded binary could not be removed: {exc}")
+        try:
+            result = database.refresh(home, settings, binary, run_env=run_env, stage=lambda: stage(home))
         except database.Busy as exc:
             self._fail(ctx, _SITE_BUSY, "REFRESH_BLOCKED", f"the database is in use, so it was not refreshed: {exc}")
-        except (database.DatabaseError, OSError) as exc:
+        except (database.DatabaseError, StagingError, PluginDataDirectoryError, OSError) as exc:
             self._fail(ctx, _SITE_DATABASE, "DATABASE_REFRESH_FAILED", f"the database was not refreshed; the installed one is untouched: {exc}")
         for warning in result.warnings:
             ctx.report.warn(_SITE_WARNING, "REFRESH_WARNING", warning)

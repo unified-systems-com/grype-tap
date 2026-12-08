@@ -253,6 +253,63 @@ class TestInstaller(TempHome):
             installer.fetch_url("http://example.invalid/grype.tar.gz")
 
 
+class TestPrune(TempHome):
+    """A superseded binary is removed once the pin moves, and only that (grype-tap#49, req-grype-binary-9)."""
+
+    def install(self, version: str, binary: bytes) -> Path:
+        archive = make_archive([file_member("grype", binary)])
+        return installer.install(self.home, pin_for(archive, version, binary), platform=PLATFORM, fetch=FakeFetch(archive))
+
+    def bin_names(self) -> list[str]:
+        return sorted(p.name for p in (self.home / "bin").iterdir())
+
+    def test_a_pin_bump_removes_the_old_binary_and_keeps_the_current_one(self) -> None:
+        old = self.install("v9.9.8", GOOD_BINARY)
+        new = self.install(VERSION, GOOD_BINARY + b"2")
+        self.assertTrue(old.exists(), "install alone does not prune")
+        self.assertEqual(installer.prune_superseded(self.home, new), [old.name])
+        self.assertEqual(self.bin_names(), sorted(["grype", new.name]))
+        self.assertEqual(os.readlink(self.home / "bin" / "grype"), new.name)
+        self.assertEqual(new.read_bytes(), GOOD_BINARY + b"2")
+        self.assertTrue(os.access(new, os.X_OK))
+        executable = [p for p in self.home.rglob("*") if p.is_file() and not p.is_symlink() and p.stat().st_mode & 0o111]
+        self.assertEqual(executable, [new], "only the file that is run keeps an executable bit")
+
+    def test_nothing_is_removed_when_the_pin_has_not_moved_and_a_second_prune_is_a_no_op(self) -> None:
+        current = self.install(VERSION, GOOD_BINARY)
+        self.assertEqual(installer.prune_superseded(self.home, current), [])
+        self.assertEqual(installer.prune_superseded(self.home, current), [])
+        self.assertEqual(self.bin_names(), sorted(["grype", current.name]))
+
+    def test_only_files_named_as_the_installer_names_a_binary_are_removed(self) -> None:
+        current = self.install(VERSION, GOOD_BINARY)
+        bin_dir = self.home / "bin"
+        kept = {
+            ".grype-v9.9.7.1234.tmp": "an install in flight",
+            "grype-notes.txt": "an operator's file",
+            "grype-v9.9.7-rc1": "not the pin's version shape",
+            "grype-v1.2.3.bak": "not the pin's version shape",
+        }
+        for name in kept:
+            (bin_dir / name).write_text("x")
+        (bin_dir / "grype-v9.9.6").mkdir()  # a directory with a binary's name is not a binary
+        (bin_dir / "grype-v9.9.5").symlink_to(current.name)  # nor is a link
+        (bin_dir / "grype-v9.9.4").write_bytes(GOOD_BINARY)  # this one is
+        self.assertEqual(installer.prune_superseded(self.home, current), ["grype-v9.9.4"])
+        self.assertEqual(self.bin_names(), sorted(["grype", current.name, "grype-v9.9.5", "grype-v9.9.6", *kept]))
+
+    def test_the_file_the_link_points_at_is_never_removed(self) -> None:
+        old = self.install("v9.9.8", GOOD_BINARY)
+        new = self.install(VERSION, GOOD_BINARY + b"2")
+        os.remove(self.home / "bin" / "grype")
+        (self.home / "bin" / "grype").symlink_to(old.name)  # an operator pointed it back by hand
+        self.assertEqual(installer.prune_superseded(self.home, new), [])
+        self.assertTrue(old.exists() and new.exists())
+
+    def test_a_home_with_no_bin_directory_has_nothing_to_prune(self) -> None:
+        self.assertEqual(installer.prune_superseded(self.home, self.home / "bin" / f"grype-{VERSION}"), [])
+
+
 class TestSettings(TempHome):
     def test_defaults_when_no_file_exists(self) -> None:
         loaded = settings.load_settings(self.home)

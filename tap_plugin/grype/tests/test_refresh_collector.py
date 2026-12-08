@@ -18,7 +18,7 @@ from tap_plugin.grype.binary_pin import PinError
 from tap_plugin.grype.collectors import refresh as mod
 from tap_plugin.grype.installer import InstallError
 
-from tap_cares.run_context import CollectionContext
+from tap_cares.run_context import CollectionContext, RunContext
 from tap_cares.tests.fakes import fake_config
 
 PACKAGE = Path(mod.__file__).parent.parent
@@ -30,12 +30,20 @@ def status(built: datetime) -> database.DbStatus:
 
 
 class Harness:
-    """One collector and the run context core would hand it (req-tap-cares-run-report): run it, read the report."""
+    """One collector and the run context core would hand it (req-tap-cares-run-report): run it, read the report.
+
+    The context has no run row behind it (``run=None``, tap#1737), so core would refuse it scratch; the autouse
+    ``run_scratch`` fixture stands in for a run's ``scratch_env()``. ``test_collector.py`` runs through
+    ``run_collection``, where the scratch is core's own.
+    """
 
     def __init__(self) -> None:
         self.collector = mod.GrypeDatabaseRefreshCollector(fake_config())
         self.ctx = CollectionContext(
-            self.collector.config, collector_class=mod.GrypeDatabaseRefreshCollector, registry_key="grype:database_refresh"
+            self.collector.config,
+            collector_class=mod.GrypeDatabaseRefreshCollector,
+            registry_key="grype:database_refresh",
+            run=None,
         )
 
     def run(self) -> None:
@@ -55,9 +63,27 @@ def home(data_home: Path) -> Path:
     return data_home
 
 
+@pytest.fixture(autouse=True)
+def run_scratch(tmp_path: Path, monkeypatch) -> dict[str, str]:
+    """What core's ``ctx.scratch_env()`` gives a run, built by core's own ``scratch_env`` over a temporary run directory."""
+    from tap_plugins.datadir import scratch_env
+
+    path = tmp_path / "run-scratch"
+    path.mkdir(mode=0o700)
+    env = scratch_env(path)
+    monkeypatch.setattr(CollectionContext, "scratch_env", lambda self: dict(env))
+    return env
+
+
 @pytest.fixture
-def calls(monkeypatch) -> list[str]:
-    """Replace the two outside effects; record the order they were reached in."""
+def handed() -> dict:
+    """What the collector handed ``database.refresh`` besides the home, settings and binary."""
+    return {}
+
+
+@pytest.fixture
+def calls(monkeypatch, handed) -> list[str]:
+    """Replace the two outside effects; record the order they were reached in, and what the refresh was handed."""
     seen: list[str] = []
     fresh = datetime.now(UTC) - timedelta(hours=6)
 
@@ -65,8 +91,9 @@ def calls(monkeypatch) -> list[str]:
         seen.append("install")
         return BINARY
 
-    def fake_refresh(home, settings, binary):
+    def fake_refresh(home, settings, binary, *, run_env, stage):
         seen.append("refresh")
+        handed.update({"run_env": run_env, "stage": stage})
         return database.RefreshResult(outcome="installed", status=status(fresh))
 
     monkeypatch.setattr(mod, "install", fake_install)
@@ -115,6 +142,59 @@ class TestRun:
         instance.run()
         assert codes(instance, "warn") == ["REFRESH_WARNING"]
 
+    def test_grype_runs_with_the_run_scratch_environment(self, home, calls, handed, run_scratch) -> None:
+        make().run()
+        assert handed["run_env"] == run_scratch  # the run's ctx.scratch_env(), not the database directory
+        assert all(not value.startswith(str(home)) for value in handed["run_env"].values())
+        # The stage is core's, inside the plugin's data directory, and is entered by the refresh itself.
+        with handed["stage"]() as staging:
+            assert staging.parent == home / ".tap-staging"
+        assert [p for p in (home / ".tap-staging").iterdir()] == []
+
+    def test_a_superseded_binary_is_pruned_after_the_install(self, home, monkeypatch, calls) -> None:
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "grype-v9.9.8").write_bytes(b"old")
+        current = bin_dir / "grype-v9.9.9"
+
+        def install_new(_home, pin, *, platform):
+            calls.append("install")
+            current.write_bytes(b"new")
+            current.chmod(0o755)
+            database.repoint(bin_dir / "grype", current.name)
+            return current
+
+        monkeypatch.setattr(mod, "install", install_new)
+        instance = make()
+        instance.run()
+        assert sorted(p.name for p in bin_dir.iterdir()) == ["grype", "grype-v9.9.9"]
+        assert codes(instance, "warn") == [] and calls == ["install", "refresh"]
+
+    def test_a_scan_holding_the_database_defers_the_prune(self, home, monkeypatch, calls) -> None:
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        old = bin_dir / "grype-v9.9.8"
+        old.write_bytes(b"old")
+        current = bin_dir / "grype-v9.9.9"
+        current.write_bytes(b"new")
+        database.repoint(bin_dir / "grype", current.name)
+        monkeypatch.setattr(mod, "install", lambda _home, pin, *, platform: calls.append("install") or current)
+        instance = make()
+        with database.lock(home, exclusive=False):  # a scan attempt is running the binary it resolved at its start
+            instance.run()
+        assert old.exists(), "never removed while a scan holds the database"
+        assert codes(instance, "warn") == ["BINARY_PRUNE_DEFERRED"] and calls == ["install", "refresh"]
+
+    def test_a_prune_failure_is_a_warning_not_a_failed_refresh(self, home, monkeypatch, calls) -> None:
+        def cannot(_home, _binary):
+            raise PermissionError("read-only bin")
+
+        monkeypatch.setattr(mod, "prune_superseded", cannot)
+        instance = make()
+        instance.run()
+        assert calls == ["install", "refresh"]
+        assert codes(instance, "warn") == ["BINARY_PRUNE_FAILED"] and codes(instance, "error") == []
+
 
 class TestFailures:
     def test_invalid_settings_fetch_nothing(self, home, calls) -> None:
@@ -134,6 +214,16 @@ class TestFailures:
         with pytest.raises(mod.GrypeRefreshError):
             instance.run()
         assert calls == [] and codes(instance, "error") == ["HOME_UNWRITABLE"]
+
+    def test_a_run_with_no_scratch_fetches_nothing(self, home, monkeypatch, calls) -> None:
+        # Core's own scratch_env, on a context with no run behind it: core refuses it scratch (ScratchUnavailable).
+        monkeypatch.setattr(CollectionContext, "scratch_env", RunContext.scratch_env)
+        instance = make()
+        with pytest.raises(mod.GrypeRefreshError) as exc:
+            instance.run()
+        assert calls == [] and codes(instance, "error") == ["SCRATCH_UNAVAILABLE"]
+        assert "scratch" in str(exc.value)
+        assert not (home / "bin").exists()
 
     def test_a_directory_core_has_not_provisioned_fetches_nothing(self, home, calls) -> None:
         home.rmdir()  # the volume is there; this plugin's directory is not (req-grype-data-directory-3)

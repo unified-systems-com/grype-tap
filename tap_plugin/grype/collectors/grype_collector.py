@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +27,7 @@ from tap_plugin.grype import database, document, plan, reader
 from tap_plugin.grype.binary_pin import PinError, load_pin
 from tap_plugin.grype.database import Runner, run_command
 from tap_plugin.grype.home import resolve_home
-from tap_plugin.grype.scan import ScanError, scan_document, scratch_dir
+from tap_plugin.grype.scan import ScanError, attempt_dir, scan_document
 from tap_plugin.grype.settings import Settings, SettingsError, load_settings
 
 from tap_cares import NOT_CONFIGURABLE
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 _SITE_STARTED = "483e"
 _SITE_SKIPPED = "4287"
 _SITE_HOME = "9b1f"
+_SITE_SCRATCH = "5dbf"
 _SITE_SETTINGS = "4fa6"
 _SITE_BINARY = "5967"
 _SITE_SCANNER = "6d75"
@@ -95,10 +96,14 @@ class Landed:
     plan: plan.Plan
 
 
-def reported_version(binary: Path, run: Runner = run_command) -> str | None:
-    """The version ``grype --version`` prints (``grype 0.120.1`` gives ``0.120.1``), or ``None`` if it cannot be read."""
+def reported_version(binary: Path, run: Runner = run_command, *, env: Mapping[str, str]) -> str | None:
+    """The version ``grype --version`` prints (``grype 0.120.1`` gives ``0.120.1``), or ``None`` if it cannot be read.
+
+    ``env`` is all the process is given: in a run, the run's ``ctx.scratch_env()`` (its home and temporary
+    directories inside the run's scratch); in a self-test, which has no run, nothing at all.
+    """
     try:
-        result = run([str(binary), "--version"], {})
+        result = run([str(binary), "--version"], dict(env))
     except OSError:
         return None
     if result.returncode != 0:
@@ -176,12 +181,23 @@ class GrypeCollector(CollectorBase):
         except PluginDataDirectoryError as exc:
             self._fail(ctx, _SITE_HOME, "HOME_UNAVAILABLE", f"the plugin data directory is not available; nothing was scanned and no run was written: {exc}")
         try:
+            # The run's own scratch, from core (req-tap-plugin-datadir-scratch): the SBOMs and Grype's output go in it,
+            # and Grype's home and temporary directories are inside it. Core removes it when the run ends.
+            run_scratch = Path(ctx.scratch_dir())
+            run_env = ctx.scratch_env()
+        except PluginDataDirectoryError as exc:  # core's ScratchUnavailable is one
+            self._fail(ctx, _SITE_SCRATCH, "SCRATCH_UNAVAILABLE", f"core could not hand this run its scratch directory; nothing was scanned and no run was written: {exc}")
+        try:
             settings = load_settings(home)
             pin = load_pin()
         except (SettingsError, PinError) as exc:
             self._fail(ctx, _SITE_SETTINGS, "SETTINGS_INVALID", f"the settings or the pin are not usable; nothing was scanned: {exc}")
-        binary = home / "bin" / "grype"
-        version = reported_version(binary, self.runner)
+        # The link is read once, here: the run checks and runs the one versioned file it points at now, so a refresh
+        # that places a newly pinned binary and repoints the link mid-run cannot give this run two Grype versions. If
+        # that refresh also removes this file as superseded (only possible between attempts, when no shared lock is
+        # held), the next invocation fails closed as a document failure; it never runs a different binary.
+        binary = (home / "bin" / "grype").resolve()
+        version = reported_version(binary, self.runner, env=run_env)
         wanted = pin.version.lstrip("v")
         if version != wanted:
             self._fail(
@@ -198,7 +214,7 @@ class GrypeCollector(CollectorBase):
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 with database.lock(home, exclusive=False):
-                    landed = self._attempt(ctx, home, binary, settings, version, scanner_id)
+                    landed = self._attempt(ctx, home, binary, settings, version, scanner_id, run_scratch, run_env)
             except database.Busy as exc:
                 self._fail(ctx, _SITE_BUSY, "REFRESH_RUNNING", f"the database is being refreshed, so nothing was scanned: {exc}")
             if isinstance(landed, str):  # the grid moved: read it again
@@ -209,14 +225,24 @@ class GrypeCollector(CollectorBase):
             return
         self._fail(ctx, _SITE_KEPT_MOVING, "GRID_KEPT_MOVING", f"the grid changed under {MAX_ATTEMPTS} attempts in a row; nothing was written. Last: {last}")
 
-    def _attempt(self, ctx: CollectionContext, home: Path, binary: Path, settings: Settings, version: str, scanner_id: str) -> Landed | str:
+    def _attempt(
+        self,
+        ctx: CollectionContext,
+        home: Path,
+        binary: Path,
+        settings: Settings,
+        version: str,
+        scanner_id: str,
+        run_scratch: Path,
+        run_env: Mapping[str, str],
+    ) -> Landed | str:
         """One read, scan, plan and write. Returns what landed, or (as text) why the grid moved and it must be redone."""
         run_key = str(uuid7())
         observed_at = datetime.now(UTC)
         db_dir: Path | None = None
         try:
             db_dir = database.resolve_current(home)
-            status = database.read_status(binary, db_dir, self.runner)
+            status = database.read_status(binary, db_dir, self.runner, run_env=run_env)
         except database.DatabaseError:
             status = None
         verdict = database.age_outcome(status, observed_at, settings.database_max_age_days)
@@ -231,7 +257,7 @@ class GrypeCollector(CollectorBase):
         os_props = {os_id: reader.read_operating_system(os_id) for os_id in grouped if os_id}
         scanned_from = target_signature(rows, systems, os_props)
         results: list[plan.DocumentResult] = []
-        with scratch_dir(home, run_key) as scratch:
+        with attempt_dir(run_scratch, run_key) as scratch:
             for index, (os_id, members) in enumerate(sorted(grouped.items(), key=lambda item: item[0] or "")):
                 label = f"os:{os_id or 'none'}"
                 target_ids = tuple(grid_target.target.id for grid_target, _ in members)
@@ -241,7 +267,9 @@ class GrypeCollector(CollectorBase):
                     os_props[os_id] if os_id else None,
                 )
                 try:
-                    parsed = scan_document(binary, db_dir, sbom, scratch, expected_version=version, index=index, run=self.runner)
+                    parsed = scan_document(
+                        binary, db_dir, sbom, scratch, expected_version=version, index=index, run=self.runner, run_env=run_env
+                    )
                 except ScanError as exc:
                     ctx.report.warn(_SITE_DOCUMENT, "DOCUMENT_FAILED", f"{label}: {exc}", message_data={"document": label, "targets": len(target_ids)})
                     parsed = None
@@ -347,7 +375,7 @@ class GrypeCollector(CollectorBase):
         binary = home / "bin" / "grype"
         try:
             wanted = load_pin().version.lstrip("v")
-            version = reported_version(binary, cls.runner)
+            version = reported_version(binary, cls.runner, env={})  # a self-test has no run, so no run scratch
             if version == wanted:
                 checks.append(check_pass("BINARY_VERSION", f"Grype {version} is installed, as pinned."))
             else:
@@ -362,7 +390,7 @@ class GrypeCollector(CollectorBase):
             checks.append(check_fail("BINARY_PIN_INVALID", str(exc), readiness_status=CollectorReadinessStatus.MISCONFIGURED))
         if settings is not None:
             try:
-                status = database.read_status(binary, database.resolve_current(home), cls.runner)
+                status = database.read_status(binary, database.resolve_current(home), cls.runner, run_env=None)
             except (database.DatabaseError, OSError):
                 status = None
             verdict = database.age_outcome(status, datetime.now(UTC), settings.database_max_age_days)

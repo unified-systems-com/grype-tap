@@ -10,16 +10,21 @@ lifecycle of the findings it writes. **What lives elsewhere.** The package, libr
 types and the SBOM builder are computing_core's; the vulnerability, scanner, scan-run and finding types
 are compliance_core's. It ships no pages and no types of its own.
 
-**Requires.** TAP v0.6.4 or later (`requires_tap = ">=0.6.4"`), with compliance_core v0.9.1 and
-computing_core v0.13.0 in the `ci` boot record. Both collectors report only through the run context
+**Requires.** TAP v0.7.1 or later (`requires_tap = ">=0.7.1"`), with compliance_core v0.9.3 and
+computing_core v0.13.1 (their releases on that floor, tap#1760) as the declared minimums and in the `ci` boot
+record. 0.7.1 is the first core with per-run scratch (`ctx.scratch_dir()`, `ctx.scratch_env()`) and core-swept
+staging (`tap_plugins.data_dir_stage`), which both collectors now use. Both collectors report only through the run context
 core hands to `run(self, ctx)` (0.6.4's run report) and declare that they have nothing to configure
 (`NOT_CONFIGURABLE`, 0.6.0's run configurations). Each one's configuration is seeded by
 `grift/run_configuration.grift.json`, and the two schedules target those configurations. The operator
 settings stay in `<home>/settings.json`, never on the grid. The plugin has no migrations.
 
 **Where it keeps things.** `<home>` is the plugin's data directory, which core owns (`[data_directory]` in the
-manifest, `req-grype-data-directory`): the pinned binary, the database builds, `settings.json` and per-run
-scratch. It is declared `durability = "state"` because of the settings file, so the instance must have a plugin
+manifest, `req-grype-data-directory`): the pinned binary (a superseded one is removed when the pin moves), the
+database builds and `settings.json`. A database refresh stages in core's `.tap-staging/` inside it, which core
+removes even after a killed refresh. A run's scratch (the SBOMs, Grype's output, and Grype's home and temporary
+directory) is core's run scratch, outside `<home>`, removed when the run ends. The directory is declared
+`durability = "state"` because of the settings file, so the instance must have a plugin
 data volume (`TAP_PLUGIN_DATA_ROOT`; TAP's own compose files enable one) or boot refuses, naming this plugin.
 There is no `GRYPE_TAP_HOME` any more.
 
