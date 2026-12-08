@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.1](https://github.com/unified-systems-com/grype-tap/compare/v0.3.0...v0.3.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* a scan runs one resolved binary; prune superseded binaries under the database lock ([4dca3a4](https://github.com/unified-systems-com/grype-tap/commit/4dca3a458fd3e7433e83511ab4abd28a297c577b))
+* raise the tap floor to v0.7.1; run scratch and DB staging through core (tap[#1760](https://github.com/unified-systems-com/grype-tap/issues/1760)) ([b058536](https://github.com/unified-systems-com/grype-tap/commit/b05853652ed8e126da74cb78632c5bafc0966458))
+* raise the tap floor to v0.7.1; run scratch and DB staging through core (tap[#1760](https://github.com/unified-systems-com/grype-tap/issues/1760)) ([15afb8f](https://github.com/unified-systems-com/grype-tap/commit/15afb8fe69696a7e439da402ab462ddb70b4ed4a))
+
 ## [0.3.0](https://github.com/unified-systems-com/grype-tap/compare/v0.2.0...v0.3.0) (2026-12-06)
 
 
