@@ -42,6 +42,7 @@ _SITE_SCRATCH = "5b98"
 _SITE_SETTINGS = "3a4d"
 _SITE_BINARY = "d45e"
 _SITE_BINARY_PRUNE = "b426"
+_SITE_BINARY_PRUNE_DEFERRED = "50c9"
 _SITE_BUSY = "ee3e"
 _SITE_DATABASE = "7879"
 _SITE_WARNING = "db10"
@@ -95,9 +96,14 @@ class GrypeDatabaseRefreshCollector(CollectorBase):
         except (PinError, InstallError, OSError) as exc:
             self._fail(ctx, _SITE_BINARY, "BINARY_INSTALL_FAILED", f"the pinned Grype binary could not be placed: {exc}")
         # Once the pinned binary is in place, a binary of any other version is removed (grype-tap#49): only the file that
-        # is run keeps an executable bit. A failure is a warning: the pinned binary is placed and the refresh goes on.
+        # is run keeps an executable bit. It is removed under the exclusive database lock, so never while a scan attempt
+        # holds the shared one (a scan runs the versioned file it resolved at its start). A scan holding the lock defers
+        # the removal to a later refresh, and a failure is a warning: the pinned binary is placed and the refresh goes on.
         try:
-            prune_superseded(home, binary)
+            with database.lock(home, exclusive=True):
+                prune_superseded(home, binary)
+        except database.Busy:
+            ctx.report.warn(_SITE_BINARY_PRUNE_DEFERRED, "BINARY_PRUNE_DEFERRED", "a scan holds the database, so a superseded binary is removed by a later refresh")
         except OSError as exc:
             ctx.report.warn(_SITE_BINARY_PRUNE, "BINARY_PRUNE_FAILED", f"{binary.name} is in place, but a superseded binary could not be removed: {exc}")
         try:

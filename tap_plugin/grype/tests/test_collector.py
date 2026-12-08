@@ -354,6 +354,11 @@ class TestGuards:
         old = CollectionJob.objects.create(
             name="old", description="x", status="running", started_at=datetime.now(UTC) - timedelta(hours=9)
         )
+        # A job core still counts as alive: its own owner (as every collection job opens), and still waiting for its
+        # task to start, which core never closes by age (req-tap-cares-runconfig-concurrency-12). From TAP 0.7.1 the run
+        # mop-up abandons an ownerless row like the bare one above at the next run's start, past its 30-minute backstop,
+        # so without this the guard would never see it; the point here is that the plugin adds no age of its own.
+        CollectionJob.objects.filter(pk=old.pk).update(owner_job_id=old.entity_id)
         job = collect()
         assert report_summary(job).startswith("Skipped:") and str(old.entity_id) in report_summary(job) and runs().count() == 0
 

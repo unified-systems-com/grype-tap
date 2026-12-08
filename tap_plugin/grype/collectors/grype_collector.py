@@ -192,7 +192,11 @@ class GrypeCollector(CollectorBase):
             pin = load_pin()
         except (SettingsError, PinError) as exc:
             self._fail(ctx, _SITE_SETTINGS, "SETTINGS_INVALID", f"the settings or the pin are not usable; nothing was scanned: {exc}")
-        binary = home / "bin" / "grype"
+        # The link is read once, here: the run checks and runs the one versioned file it points at now, so a refresh
+        # that places a newly pinned binary and repoints the link mid-run cannot give this run two Grype versions. If
+        # that refresh also removes this file as superseded (only possible between attempts, when no shared lock is
+        # held), the next invocation fails closed as a document failure; it never runs a different binary.
+        binary = (home / "bin" / "grype").resolve()
         version = reported_version(binary, self.runner, env=run_env)
         wanted = pin.version.lstrip("v")
         if version != wanted:

@@ -170,6 +170,21 @@ class TestRun:
         assert sorted(p.name for p in bin_dir.iterdir()) == ["grype", "grype-v9.9.9"]
         assert codes(instance, "warn") == [] and calls == ["install", "refresh"]
 
+    def test_a_scan_holding_the_database_defers_the_prune(self, home, monkeypatch, calls) -> None:
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        old = bin_dir / "grype-v9.9.8"
+        old.write_bytes(b"old")
+        current = bin_dir / "grype-v9.9.9"
+        current.write_bytes(b"new")
+        database.repoint(bin_dir / "grype", current.name)
+        monkeypatch.setattr(mod, "install", lambda _home, pin, *, platform: calls.append("install") or current)
+        instance = make()
+        with database.lock(home, exclusive=False):  # a scan attempt is running the binary it resolved at its start
+            instance.run()
+        assert old.exists(), "never removed while a scan holds the database"
+        assert codes(instance, "warn") == ["BINARY_PRUNE_DEFERRED"] and calls == ["install", "refresh"]
+
     def test_a_prune_failure_is_a_warning_not_a_failed_refresh(self, home, monkeypatch, calls) -> None:
         def cannot(_home, _binary):
             raise PermissionError("read-only bin")
