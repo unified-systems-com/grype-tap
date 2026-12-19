@@ -1,6 +1,6 @@
 manifest_version = "0"
 plugin_version = "0.3.1" # x-release-please-version
-requires_tap = ">=0.7.1"  # the fleet floor (tap#1760): both collectors take their per-run scratch from ctx.scratch_dir()/ctx.scratch_env() and the refresh stages through tap_plugins.data_dir_stage, which first ship in 0.7.1 (tap#1728, tap#1857, tap#1861); the boot record carries the identity block (tap#1759). Both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
+requires_tap = ">=0.9.0"  # the fleet floor (tap#1760): both collectors take their per-run scratch from ctx.scratch_dir()/ctx.scratch_env() and the refresh stages through tap_plugins.data_dir_stage, which first ship in 0.7.1 (tap#1728, tap#1857, tap#1861); the boot record carries the identity block (tap#1759). Both collectors implement run(self, ctx) and report only through the run report (declared scopes, per-scope terminal status), which first ships in 0.6.4 (tap#1447); 0.6.0 also requires each collector to declare its run configuration and refuses GRIFT headers below the record floors (spine 2, batch 2). No migrations here, so the 0.6.0 chain reset leaves nothing to rebase
 slug = "grype"
 name = "TAP Grype"
 description = "A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid."
@@ -62,4 +62,4 @@ scan_schedule = "grift/scan_schedule.grift.json"
 [[boot.records]]
 name = "ci"
 description = "RESERVED NAME (req-boot-bootstrap-ci-record): the stack this plugin's own tests run in - depends_on closure + self, offline, credential-free. The consumer flips self to editable."
-sha256 = "94383ff43edfd0a76a462686720791e907daddb7a0e43481fc907bbd5f3f22f6"
+sha256 = "48de44ecfbc58596653b27894cebd16c72952f1e856ec0820584c1a233e8347a"
