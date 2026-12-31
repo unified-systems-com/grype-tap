@@ -16,10 +16,10 @@ dynamic = ["version"]
 # Tier-0 dependencies (req-tap-plugin-arch-dependencies-1): the two vocabularies this plugin
 # reads and writes. Grype itself is NOT a Python dependency: it is a pinned release binary
 # placed by an operator step (req-grype-binary), because Grype is not published to PyPI.
-# Floors compliance_core 0.9.3 and computing_core 0.13.1: their releases on the TAP 0.7.1 floor (tap#1760).
+# Floors compliance_core 0.10.0 and computing_core 0.17.0: their releases on tap 0.10 (tap#1760).
 dependencies = [
-    "compliance-core-tap>=0.9.3",
-    "computing-core-tap>=0.13.1",
+    "compliance-core-tap>=0.10.0",
+    "computing-core-tap>=0.17.0",
 ]
 
 [project.entry-points."tap.plugins"]

@@ -10,6 +10,7 @@ database, submits the document through ``grift_import``, and checks what the gri
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,6 +23,7 @@ from tap_grid.grift.upgrade import build_header
 from tap_grid.models import Edge, Entity
 from tap_grid.registry import get_model_class
 from tap_grid.services import create_edge, create_node, delete_node, patch_node
+from tap_plugin.computing_core.package_identity import DISTRO_PURL_TYPES, NO_DISTRO
 from tap_plugin.grype import document, plan, reader
 from tap_plugin.grype.tests import recordings
 from tap_plugin.grype.tests.test_plan import parsed
@@ -40,8 +42,11 @@ def link(source: Entity, target: Entity, edge_type: str, **properties: Any) -> E
     return create_edge(source, target, edge_type, properties=properties or None)
 
 
-def package(name: str, version: str = "1.0", ecosystem: str = "apk", purl: str | None = None) -> Entity:
-    payload = {"ecosystem": ecosystem, "name": name, "version": version}
+def package(name: str, version: str = "1.0", ecosystem: str = "apk", purl: str | None = None, distro: str | None = None) -> Entity:
+    """A package as computing_core keys it: ``distro`` is the purl namespace for a distribution type, ``none`` otherwise."""
+    if distro is None:
+        distro = "wolfi" if ecosystem in DISTRO_PURL_TYPES else NO_DISTRO
+    payload = {"ecosystem": ecosystem, "distro": distro, "name": name, "version": version}
     if purl:
         payload["purl"] = purl
     return make("computing_core__package", payload)
@@ -54,13 +59,28 @@ class TestReadTargets:
         lib = make("computing_core__library", {"ecosystem": "generic", "name": "vendored", "version": "2", "purl": "pkg:generic/vendored@2"})
         rows = {gt.target.id: (gt, props) for gt, props in reader.read_targets()}
         grid_target, props = rows[str(pkg.id)]
-        assert (grid_target.entity_type, grid_target.natural_key) == ("computing_core__package", ("apk", "libssl3", "3.5.4-r0"))
+        assert (grid_target.entity_type, grid_target.natural_key) == ("computing_core__package", ("apk", "wolfi", "libssl3", "3.5.4-r0"))
         assert (grid_target.target.kind, grid_target.target.ecosystem, grid_target.target.purl) == ("package", "apk", "pkg:apk/wolfi/libssl3@3.5.4-r0")
-        assert props["ecosystem"] == "apk" and props["cpe_candidates"] == []
+        assert props["ecosystem"] == "apk" and props["distro"] == "wolfi" and props["cpe_candidates"] == []
         library, _ = rows[str(lib.id)]
         assert (library.entity_type, library.natural_key, library.target.kind, library.target.ecosystem) == (
             "computing_core__library", ("generic", "vendored", "2"), "library", "generic",
         )
+
+    def test_two_packages_that_differ_only_by_distribution_are_two_targets_two_sbom_rows_and_two_finding_keys(self) -> None:
+        """computing_core keys a package by its distribution too, and grype follows the model's key, not a shape of its own."""
+        from tap_plugin.computing_core.sbom.builder import build_cyclonedx
+
+        alpine = package("openssl", "3.3.0-r0", purl="pkg:apk/alpine/openssl@3.3.0-r0", distro="alpine")
+        wolfi = package("openssl", "3.3.0-r0", purl="pkg:apk/wolfi/openssl@3.3.0-r0", distro="wolfi")
+        rows = {gt.target.id: (gt, props) for gt, props in reader.read_targets()}
+        keys = {rows[str(p.id)][0].natural_key for p in (alpine, wolfi)}
+        assert keys == {("apk", "alpine", "openssl", "3.3.0-r0"), ("apk", "wolfi", "openssl", "3.3.0-r0")}
+        findings = {plan.finding_key("CVE-0000-0001", rows[str(p.id)][0]) for p in (alpine, wolfi)}
+        assert len(findings) == 2
+        sbom = json.loads(build_cyclonedx([rows[str(p.id)][1] for p in (alpine, wolfi)]))
+        purls = sorted(component["purl"] for component in sbom["components"])
+        assert len(purls) == 2 and "/alpine/" in purls[0] and "/wolfi/" in purls[1]
 
     def test_a_package_without_a_purl_has_none_on_the_target(self) -> None:
         pkg = package("bare")

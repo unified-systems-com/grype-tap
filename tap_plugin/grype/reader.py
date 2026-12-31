@@ -102,15 +102,22 @@ def read_targets() -> list[tuple[plan.GridTarget, dict[str, Any]]]:
         ("package", PACKAGE_TYPE, Package, ()),
         ("library", LIBRARY_TYPE, Library, ("source_kind", "source_url", "path")),
     ):
-        for obj in model.objects.all().order_by("ecosystem", "name", "version", "id"):
+        for obj in model.objects.all().order_by(*model.NATURAL_KEY, "id"):
             node_id = str(obj.entity_id)
             target = Target(
                 id=node_id, kind=kind, name=obj.name, version=obj.version, ecosystem=obj.ecosystem or None, purl=obj.purl or None
             )
-            grid_target = plan.GridTarget(target, entity_type, (obj.ecosystem, obj.name, obj.version))
+            # The key is the type's own, read from the model, never a shape written down here: computing_core keys
+            # a package (ecosystem, distro, name, version) and a library (ecosystem, name, version), and a finding's
+            # key carries each field of it, so two packages that differ only by distribution are two findings.
+            natural_key = tuple(str(getattr(obj, key_field)) for key_field in model.NATURAL_KEY)
+            grid_target = plan.GridTarget(target, entity_type, natural_key)
+            # Every key field goes to the document builder too: it keeps one SBOM row per natural key and writes
+            # the distribution into a package's purl, so a package handed over without it would collapse into
+            # another distribution's row.
             props: dict[str, Any] = {
-                "ecosystem": obj.ecosystem, "name": obj.name, "version": obj.version, "purl": obj.purl,
-                "cpe": obj.cpe, "license": obj.license, **{f: getattr(obj, f) for f in extra},
+                **{key_field: getattr(obj, key_field) for key_field in model.NATURAL_KEY},
+                "purl": obj.purl, "cpe": obj.cpe, "license": obj.license, **{f: getattr(obj, f) for f in extra},
             }
             if kind == "package":
                 props["cpe_candidates"] = list(obj.cpe_candidates or [])

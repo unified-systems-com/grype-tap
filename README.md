@@ -10,13 +10,17 @@ lifecycle of the findings it writes. **What lives elsewhere.** The package, libr
 types and the SBOM builder are computing_core's; the vulnerability, scanner, scan-run and finding types
 are compliance_core's. It ships no pages and no types of its own.
 
-**Requires.** TAP v0.7.1 or later (`requires_tap = ">=0.7.1"`), with compliance_core v0.9.3 and
-computing_core v0.13.1 (their releases on that floor, tap#1760) as the declared minimums and in the `ci` boot
-record. 0.7.1 is the first core with per-run scratch (`ctx.scratch_dir()`, `ctx.scratch_env()`) and core-swept
-staging (`tap_plugins.data_dir_stage`), which both collectors now use. Both collectors report only through the run context
+**Requires.** TAP v0.10.0-rc.1 or later (`requires_tap = ">=0.10.0-rc.1"`), with compliance_core v0.10.0 and
+computing_core v0.17.0 (their releases on tap 0.10, tap#1760) as the declared minimums and in the `ci` boot
+record. tap 0.10 is a breaking release that boots fresh grids only; it requires `install.offline` in boot
+records, and the `ci` record states `false`, the behaviour before the key existed. Per-run scratch
+(`ctx.scratch_dir()`, `ctx.scratch_env()`) and core-swept staging (`tap_plugins.data_dir_stage`), which both
+collectors use, first shipped in 0.7.1. Both collectors report only through the run context
 core hands to `run(self, ctx)` (0.6.4's run report) and declare that they have nothing to configure
 (`NOT_CONFIGURABLE`, 0.6.0's run configurations). Each one's configuration is seeded by
-`grift/run_configuration.grift.json`, and the two schedules target those configurations. The operator
+`grift/run_configuration.grift.json`, and the two schedules target those configurations. Each seeded
+configuration states `reconcile_authority` `false` and `reconcile_budget` `0`, as tap 0.10 requires, so a run
+never ends records through reconcile. The operator
 settings stay in `<home>/settings.json`, never on the grid. The plugin has no migrations.
 
 **Where it keeps things.** `<home>` is the plugin's data directory, which core owns (`[data_directory]` in the
