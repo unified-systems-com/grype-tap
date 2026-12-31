@@ -10,6 +10,7 @@ import json
 import unittest
 from datetime import UTC, datetime
 
+from tap_plugin.computing_core.package_identity import DISTRO_PURL_TYPES, NO_DISTRO
 from tap_plugin.grype import output, plan, targets
 from tap_plugin.grype.tests import recordings
 
@@ -19,6 +20,13 @@ NOW = datetime(2026, 10, 16, 4, 43, tzinfo=UTC)
 
 def parsed(name: str) -> output.Document:
     return output.parse_document(recordings.text(name), expected_version=VERSION)
+
+
+def _distro(purl: str, ptype: str) -> str:
+    """The purl's namespace for a distribution package type, ``none`` for a language ecosystem."""
+    if ptype not in DISTRO_PURL_TYPES:
+        return NO_DISTRO
+    return purl[len("pkg:") :].split("/")[1]
 
 
 def grid_targets(document: output.Document) -> list[plan.GridTarget]:
@@ -40,7 +48,8 @@ def grid_targets(document: output.Document) -> list[plan.GridTarget]:
         seen[art.purl] = plan.GridTarget(
             target,
             "computing_core__library" if library else "computing_core__package",
-            (art.name, art.version) if library else (ptype, art.name, art.version),
+            # A package's key as computing_core declares it: (ecosystem, distro, name, version).
+            (art.name, art.version) if library else (ptype, _distro(art.purl, ptype), art.name, art.version),
         )
     return list(seen.values())
 
@@ -191,7 +200,7 @@ class TestSecondRun(unittest.TestCase):
         self.assertEqual(len(again.coverage), len(self.grid))
 
     def test_a_finding_no_longer_matched_on_a_scanned_target_is_resolved(self) -> None:
-        stale = plan.ExistingFinding('["CVE-0000-0001","computing_core__package","apk","gone","1"]', "f-gone", self.grid[0].target.id, plan.OPEN, "x")
+        stale = plan.ExistingFinding('["CVE-0000-0001","computing_core__package","apk","wolfi","gone","1"]', "f-gone", self.grid[0].target.id, plan.OPEN, "x")
         again = run(self.grid, one_document(self.doc, self.grid), findings=[*self.findings, stale], vulnerabilities=self.vulns)
         self.assertEqual([(p.node_id, p.fields) for p in again.patch_findings], [("f-gone", {"status": "resolved"})])
         self.assertEqual(again.reports, [])  # a resolved finding keeps its edge to the last run that reported it

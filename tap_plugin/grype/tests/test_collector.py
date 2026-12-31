@@ -9,6 +9,7 @@ scan, the plan, the write through GRIFT as the collector role, and what the grid
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import os
@@ -68,6 +69,10 @@ class FakeGrype:
     ) -> None:
         self.recording = recording
         self.on_scan = on_scan  # called once, at the first scan: how a test changes the grid while Grype is scanning
+        # The hook is another writer, so it runs in the context the test built this fake in, not in the collector
+        # run's: a write made inside the run's context would open the run's own batch under the test's identity,
+        # and core then refuses the collector's write into it (a batch's write identity is fixed).
+        self._outside_the_run = contextvars.copy_context()
         self.built = built or datetime.now(UTC) - timedelta(hours=6)
         self.version = version
         self.scan_exit = scan_exit
@@ -89,7 +94,7 @@ class FakeGrype:
         if argv[1].startswith("sbom:"):
             if self.on_scan is not None:
                 hook, self.on_scan = self.on_scan, None
-                hook()
+                self._outside_the_run.run(hook)
             if self.scan_exit:
                 return RunResult(self.scan_exit, "", "boom")
             Path(argv[3].removeprefix("json=")).write_text(self.recording, encoding="utf-8")
@@ -444,11 +449,13 @@ class TestTheGridMoving:
         )
         real = mod.reader.read_nodes
         calls: list[int] = []
+        another_writer = contextvars.copy_context()  # the test's own context, not the collector run's (see FakeGrype)
 
         def moved(planned: Any) -> Any:
             calls.append(1)
             if len(calls) == 1:
-                assert patch_node(theirs.id, {"cvss_score": 9.0}).success  # after the plan was made, before the node is read whole
+                # after the plan was made, before the node is read whole
+                assert another_writer.run(patch_node, theirs.id, {"cvss_score": 9.0}).success
             return real(planned)
 
         monkeypatch.setattr(mod.reader, "read_nodes", moved)
