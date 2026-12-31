@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/unified-systems-com/grype-tap/compare/v0.3.1...v0.4.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* requires tap >=0.10.0-rc.1, computing_core >=0.17.0 and compliance_core >=0.10.0; a grid made by an earlier tap cannot be booted. A package finding's source_key gains the package's distro.
+
+### Bug Fixes
+
+* run on tap 0.10 ([aacc42d](https://github.com/unified-systems-com/grype-tap/commit/aacc42de174f78e3a52a4eda8966994efce7160a))
+
 ## [0.3.1](https://github.com/unified-systems-com/grype-tap/compare/v0.3.0...v0.3.1) (2026-12-08)
 
 
