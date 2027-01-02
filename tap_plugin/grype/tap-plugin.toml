@@ -1,5 +1,5 @@
 manifest_version = "0"
-plugin_version = "0.4.0" # x-release-please-version
+plugin_version = "0.4.1" # x-release-please-version
 requires_tap = ">=0.10.0"  # tap 0.10 is a breaking release: it boots fresh grids only, and it requires install.offline in boot records (the ci record states false, the behaviour before the key existed) (unified-systems-com/tap#1760)
 slug = "grype"
 name = "TAP Grype"

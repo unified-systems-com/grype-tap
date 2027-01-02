@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/unified-systems-com/grype-tap/compare/v0.4.0...v0.4.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* require tap 0.10.0 ([f4eee7c](https://github.com/unified-systems-com/grype-tap/commit/f4eee7c8f976af61408df7c778dadf720283a8bd))
+* require tap 0.10.0 ([fba0a52](https://github.com/unified-systems-com/grype-tap/commit/fba0a52e9fc161d6ee9f0cdd17934a4650993d13))
+
 ## [0.4.0](https://github.com/unified-systems-com/grype-tap/compare/v0.3.1...v0.4.0) (2026-12-31)
 
 
