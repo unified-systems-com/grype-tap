@@ -25,9 +25,8 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    # Pinned to unified-systems-com/tap v0.10.0-rc.1 (2ec96262), the first 0.10 candidate and the manifest floor
-    # (tap#1760): tap 0.10 is a breaking release that boots fresh grids only. The pin moves to the v0.10.0 commit when
-    # 0.10.0 is final. Move it with the floor; Renovate does not track this pin.
-    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@2ec962621b5826807c46a040c4c0dda9374ae2cc # v0.10.0-rc.1
+    # Pinned to unified-systems-com/tap v0.10.0 (b1599052) and the manifest floor
+    # (tap#1760): tap 0.10 is a breaking release that boots fresh grids only. Move it with the floor; Renovate does not track this pin.
+    uses: unified-systems-com/tap/.github/workflows/plugin-ci.yml@b15990524e3b4fd4191ae5fe238a7c6e19e884dd # v0.10.0
     with:
       plugin_slug: grype

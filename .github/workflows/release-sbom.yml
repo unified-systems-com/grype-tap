@@ -24,9 +24,9 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    # Pinned to tap v0.10.0-rc.1 (2ec96262), the first 0.10 candidate, with the manifest floor, like ci.yml: the
-    # release/attestation lane must not ride a mutable ref. The pin moves to the v0.10.0 commit when 0.10.0 is final.
+    # Pinned to tap v0.10.0 (b1599052), with the manifest floor, like ci.yml: the
+    # release/attestation lane must not ride a mutable ref.
     # Move it with the floor.
-    uses: unified-systems-com/tap/.github/workflows/plugin-release-sbom.yml@2ec962621b5826807c46a040c4c0dda9374ae2cc # v0.10.0-rc.1
+    uses: unified-systems-com/tap/.github/workflows/plugin-release-sbom.yml@b15990524e3b4fd4191ae5fe238a7c6e19e884dd # v0.10.0
     with:
       plugin_slug: grype
