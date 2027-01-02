@@ -10,7 +10,7 @@ lifecycle of the findings it writes. **What lives elsewhere.** The package, libr
 types and the SBOM builder are computing_core's; the vulnerability, scanner, scan-run and finding types
 are compliance_core's. It ships no pages and no types of its own.
 
-**Requires.** TAP v0.10.0-rc.1 or later (`requires_tap = ">=0.10.0-rc.1"`), with compliance_core v0.10.0 and
+**Requires.** TAP v0.10.0 or later (`requires_tap = ">=0.10.0"`), with compliance_core v0.10.0 and
 computing_core v0.17.0 (their releases on tap 0.10, tap#1760) as the declared minimums and in the `ci` boot
 record. tap 0.10 is a breaking release that boots fresh grids only; it requires `install.offline` in boot
 records, and the `ci` record states `false`, the behaviour before the key existed. Per-run scratch

@@ -1,6 +1,6 @@
 manifest_version = "0"
 plugin_version = "0.4.0" # x-release-please-version
-requires_tap = ">=0.10.0-rc.1"  # tap 0.10 is a breaking release: it boots fresh grids only, and it requires install.offline in boot records (the ci record states false, the behaviour before the key existed) (unified-systems-com/tap#1760)
+requires_tap = ">=0.10.0"  # tap 0.10 is a breaking release: it boots fresh grids only, and it requires install.offline in boot records (the ci record states false, the behaviour before the key existed) (unified-systems-com/tap#1760)
 slug = "grype"
 name = "TAP Grype"
 description = "A grid-native Grype scan: builds an SBOM from the packages on the grid, matches it against Grype's advisory database on a schedule, and writes findings, KEV and EPSS back to the grid."
